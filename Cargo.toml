@@ -1,6 +1,6 @@
 [package]
 name = "soundboard"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Soundboard Windows : sons au clavier, sortie casque et injection dans le micro (VB-CABLE)."
 
