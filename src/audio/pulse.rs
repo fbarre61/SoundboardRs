@@ -210,7 +210,9 @@ impl PacatStream {
             &format!("--rate={RATE}"),
             "--channels=1",
             &format!("--latency-msec={latency_ms}"),
-            "--client-name=Soundboard",
+            // Nom d'application distinct par flux : WirePlumber mémorise la sortie par application,
+            // le flux du micro ne doit pas hériter de celle du casque (ni l'inverse).
+            &format!("--client-name=Soundboard - {stream_name}"),
             &format!("--stream-name={stream_name}"),
         ]);
         if !device.is_empty() {
@@ -235,6 +237,9 @@ impl PacatStream {
             }
             return Err(format!("pacat s'est arrêté ({status}) : {}", err.trim()));
         }
+        if !device.is_empty() {
+            route_stream(child.id(), device, stream_name);
+        }
 
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
@@ -244,6 +249,29 @@ impl PacatStream {
             .map_err(|e| e.to_string())?;
         Ok(Self { child, stop, writer: Some(writer) })
     }
+}
+
+/// Vérifie que le flux du processus `pid` joue bien sur `sink`, et l'y déplace sinon : WirePlumber
+/// peut ignorer `--device` (sortie mémorisée pour l'application, cible pas encore prête…).
+fn route_stream(pid: u32, sink: &str, stream_name: &str) {
+    let pid = pid.to_string();
+    for _ in 0..20 {
+        let Ok(json) = pactl(&["--format=json", "list", "sink-inputs"]) else { break };
+        let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(&json) else { break };
+        let found = items.iter().find(|item| {
+            item.pointer("/properties/application.process.id").and_then(|v| v.as_str()) == Some(pid.as_str())
+        });
+        if let Some(item) = found {
+            let Some(index) = item.get("index").and_then(|v| v.as_u64()) else { return };
+            match pactl(&["move-sink-input", &index.to_string(), sink]) {
+                Ok(_) => applog::write(&format!("Flux « {stream_name} » (n° {index}) dirigé vers {sink}")),
+                Err(e) => applog::write(&format!("Flux « {stream_name} » : impossible de le diriger vers {sink} : {e}")),
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    applog::write(&format!("Flux « {stream_name} » introuvable dans PipeWire : routage vers {sink} non vérifié"));
 }
 
 /// Écrit le mixage dans le tube ; l'écriture bloque quand pacat a assez de données, ce qui cale
