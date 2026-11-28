@@ -4,7 +4,8 @@ name: Release
 #   git tag v0.2.0 && git push origin v0.2.0
 #
 # Fichiers de la release :
-#   soundboard-X.Y.Z-windows-x86_64.exe
+#   soundboard-X.Y.Z-windows-x86_64.msi (installateur, par utilisateur)
+#   soundboard-X.Y.Z-windows-x86_64.exe (portable)
 #   soundboard-X.Y.Z-linux-x86_64.AppImage (+ .zsync pour AppImageUpdate)
 #   soundboard-X.Y.Z-linux-x86_64.pkg.tar.zst (Arch : sudo pacman -U)
 #   SHA256SUMS.txt (+ SHA256SUMS.txt.minisig si le secret MINISIGN_SECRET_KEY existe)
@@ -53,6 +54,14 @@ jobs:
         run: |
           mkdir -p out
           cp target/release/soundboard.exe "out/soundboard-${{ needs.version.outputs.version }}-windows-x86_64.exe"
+      - name: WiX Toolset
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
+      - name: MSI
+        run: |
+          wix extension add -g WixToolset.Util.wixext/5.0.2
+          .\packaging\windows\build-msi.ps1 -Version ${{ needs.version.outputs.version }} -Exe target\release\soundboard.exe -OutDir out
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows

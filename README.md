@@ -14,6 +14,18 @@ Portage en Rust de la soundboard C# (sans la reconnaissance vocale pour l'instan
 
 ## Windows
 
+Les versions publiées sont sur la page
+[Releases](https://github.com/fbarre61/SoundboardRs/releases) :
+
+- **Installateur** `soundboard-X.Y.Z-windows-x86_64.msi` : installe pour l'utilisateur seul, sans
+  droits administrateur, dans `%LOCALAPPDATA%\Programs\Soundboard`, avec un raccourci dans le
+  menu Démarrer. L'application apparaît dans *Paramètres › Applications* (désinstallation) ; le
+  MSI d'une version plus récente remplace l'ancienne et ferme l'application si elle est ouverte.
+  La configuration (`~/.soundboard`) est conservée à la désinstallation.
+- **Portable** `soundboard-X.Y.Z-windows-x86_64.exe` : à lancer tel quel.
+
+Depuis les sources :
+
 ```powershell
 cargo run --release  # version optimisée, sans console
 ```
@@ -91,13 +103,18 @@ compris ; modifications non commitées incluses via un commit temporaire dans le
 Chaque push lance une compilation Windows et un `makepkg` dans un conteneur Arch
 (GitHub Actions) ; les binaires sont disponibles dans les artefacts du workflow.
 
+MSI en local : `.\packaging\windows\build-msi.ps1` (après `cargo build --release`), résultat dans
+`dist\`. Prérequis une fois : SDK .NET, `dotnet tool install --global wix --version 5.0.2` et
+`wix extension add -g WixToolset.Util.wixext/5.0.2`.
+
 ### Publier une version
 
 1. Changer `version` dans `Cargo.toml` (ex. `0.2.0`), `cargo check` pour mettre `Cargo.lock`
    à jour, commiter.
 2. `git tag v0.2.0 && git push origin master v0.2.0`
 
-Le workflow `release.yml` vérifie que le tag correspond à `Cargo.toml`, compile l'exe Windows,
+Le workflow `release.yml` vérifie que le tag correspond à `Cargo.toml`, compile l'exe Windows et
+son MSI (WiX 5, `packaging/windows/soundboard.wxs`),
 l'AppImage (Ubuntu 22.04, `packaging/appimage/build-appimage.sh`) et le paquet Arch
 (`packaging/arch-release/PKGBUILD`, depuis l'archive du tag), puis crée la release GitHub avec
 `SHA256SUMS.txt`.
