@@ -2,6 +2,8 @@ name: Build
 
 on:
   push:
+    # Les tags vX.Y.Z passent par release.yml.
+    branches: ['**']
   pull_request:
   workflow_dispatch:
 

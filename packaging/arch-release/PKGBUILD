@@ -1,0 +1,74 @@
+# Maintainer: fbarre61
+#
+# Paquet d'une version publiée (tag vX.Y.Z), compilé depuis l'archive des sources GitHub.
+# Utilisé par .github/workflows/release.yml, qui y inscrit la version du tag et la somme
+# SHA-256 de l'archive avant de lancer makepkg.
+#
+# À la main, pour une autre version :  sed -i 's/^pkgver=.*/pkgver=X.Y.Z/' PKGBUILD
+#                                       updpkgsums && makepkg -si
+# Pour suivre le dernier commit plutôt qu'une version : ../arch (soundboard-rs-git).
+
+pkgname=soundboard-rs
+_appid=io.github.fbarre61.Soundboard
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Soundboard : raccourcis clavier globaux et micro virtuel PipeWire pour Discord"
+arch=('x86_64' 'aarch64')
+url="https://github.com/fbarre61/SoundboardRs"
+license=('unknown')
+depends=(
+  'gcc-libs'
+  'glibc'
+  'hicolor-icon-theme'
+  'libglvnd'          # OpenGL / EGL (rendu de la fenêtre)
+  'libpulse'          # pacat / pactl (lecture et micro virtuel)
+  'libxkbcommon'
+  'libx11'            # fenêtre X11 via XWayland (glisser-déposer de fichiers)
+  'libxcursor'
+  'libxi'
+  'libxrandr'
+  'pipewire-pulse'
+  'wayland'
+  'xdg-desktop-portal' # raccourcis globaux et dialogues de fichiers
+)
+optdepends=(
+  'xdg-desktop-portal-kde: raccourcis globaux et sélecteur de fichiers sous KDE Plasma'
+  'xdg-desktop-portal-gnome: raccourcis globaux (GNOME 48+) et sélecteur de fichiers'
+  'xorg-xwayland: glisser-déposer de fichiers sous Wayland (installé avec Plasma)'
+)
+makedepends=('cargo')
+conflicts=('soundboard-rs-git')
+# Pas de paquet soundboard-rs-debug à côté du paquet publié.
+options=('!debug')
+# GitHub retire le « v » du tag dans le nom du dossier de l'archive.
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+_srcdir() { echo "SoundboardRs-$pkgver"; }
+
+prepare() {
+  cd "$(_srcdir)"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$(_srcdir)"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$(_srcdir)"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$(_srcdir)"
+  install -Dm755 target/release/soundboard "$pkgdir/usr/bin/soundboard-rs"
+  install -Dm644 "packaging/linux/$_appid.desktop" -t "$pkgdir/usr/share/applications/"
+  install -Dm644 "packaging/linux/$_appid.svg" -t "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname/"
+}

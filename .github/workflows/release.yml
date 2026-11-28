@@ -1,0 +1,154 @@
+name: Release
+
+# Publie une version : pousser un tag vX.Y.Z identique à la version de Cargo.toml.
+#   git tag v0.2.0 && git push origin v0.2.0
+#
+# Fichiers de la release :
+#   soundboard-X.Y.Z-windows-x86_64.exe
+#   soundboard-X.Y.Z-linux-x86_64.AppImage (+ .zsync pour AppImageUpdate)
+#   soundboard-X.Y.Z-linux-x86_64.pkg.tar.zst (Arch : sudo pacman -U)
+#   SHA256SUMS.txt (+ SHA256SUMS.txt.minisig si le secret MINISIGN_SECRET_KEY existe)
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: Tag = version de Cargo.toml
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          cargo_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if ! [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Le tag doit être de la forme vX.Y.Z (reçu : $GITHUB_REF_NAME)"
+            exit 1
+          fi
+          if [ "$tag" != "$cargo_ver" ]; then
+            echo "::error::Tag v$tag différent de la version de Cargo.toml ($cargo_ver)"
+            exit 1
+          fi
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tests
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Nom du fichier
+        shell: bash
+        run: |
+          mkdir -p out
+          cp target/release/soundboard.exe "out/soundboard-${{ needs.version.outputs.version }}-windows-x86_64.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: out/*
+
+  appimage:
+    needs: version
+    runs-on: ubuntu-latest
+    # glibc 2.35 : l'AppImage fonctionne aussi sur les distributions plus anciennes qu'Arch.
+    container: ubuntu:22.04
+    steps:
+      - name: Outils de compilation
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl ca-certificates git file zsync desktop-file-utils
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tests
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: appimagetool
+        run: |
+          curl -fsSL -o /usr/local/bin/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /usr/local/bin/appimagetool
+      - name: AppImage
+        env:
+          # Pas de FUSE dans le conteneur : appimagetool s'extrait puis s'exécute.
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: bash packaging/appimage/build-appimage.sh "${{ needs.version.outputs.version }}" target/release/soundboard out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-appimage
+          path: out/*
+
+  arch:
+    needs: version
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Outils de compilation
+        run: pacman -Syu --noconfirm --needed base-devel pacman-contrib sudo
+      - uses: actions/checkout@v4
+      - name: makepkg (archive du tag sur GitHub)
+        run: |
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          build=/home/builder/pkg
+          mkdir -p "$build"
+          cp packaging/arch-release/PKGBUILD "$build/"
+          chown -R builder: "$build"
+          cd "$build"
+          sudo -u builder sed -i "s/^pkgver=.*/pkgver=${{ needs.version.outputs.version }}/" PKGBUILD
+          # Somme de l'archive téléchargée, inscrite dans le PKGBUILD avant la compilation.
+          sudo -u builder updpkgsums
+          sudo -u builder makepkg --syncdeps --noconfirm
+          pacman -Qlp ./*.pkg.tar.zst
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp ./*.pkg.tar.zst "$GITHUB_WORKSPACE/out/soundboard-${{ needs.version.outputs.version }}-linux-x86_64.pkg.tar.zst"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-arch
+          path: out/*
+
+  release:
+    needs: [version, windows, appimage, arch]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Signature minisign
+        working-directory: dist
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::warning::Secret MINISIGN_SECRET_KEY absent : SHA256SUMS.txt n'est pas signé"
+            exit 0
+          fi
+          sudo apt-get update && sudo apt-get install -y minisign
+          key=$(mktemp)
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          minisign -S -s "$key" -m SHA256SUMS.txt -t "soundboard ${{ needs.version.outputs.version }}"
+          rm -f "$key"
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Soundboard ${{ needs.version.outputs.version }}
+          generate_release_notes: true
+          files: dist/*

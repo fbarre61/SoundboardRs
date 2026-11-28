@@ -20,9 +20,23 @@ L'exécutable se trouve dans `target\release\soundboard.exe`. Pour l'injection m
 [VB-CABLE](https://vb-audio.com/Cable/), choisissez « CABLE Input » comme câble virtuel dans les
 paramètres, puis « CABLE Output » comme micro dans Discord.
 
-## Arch Linux
+## Linux
 
-Installation :
+Les versions publiées sont sur la page
+[Releases](https://github.com/fbarre61/SoundboardRs/releases) :
+
+- **AppImage** (toutes distributions, glibc 2.35+) : télécharger
+  `soundboard-X.Y.Z-linux-x86_64.AppImage`, `chmod +x`, lancer. Nécessite `fusermount`
+  (paquet `fuse3` ou `fuse2`), PipeWire (`pactl` / `pacat`) et `xdg-desktop-portal`.
+  Le fichier `.zsync` permet la mise à jour différentielle avec AppImageUpdate.
+- **Arch Linux** : `sudo pacman -U soundboard-X.Y.Z-linux-x86_64.pkg.tar.zst`
+  (paquet `soundboard-rs`).
+
+`SHA256SUMS.txt` donne l'empreinte de chaque fichier : `sha256sum -c --ignore-missing SHA256SUMS.txt`.
+
+## Arch Linux (dernier commit)
+
+Installation depuis les sources :
 
 ```bash
 git clone https://github.com/fbarre61/SoundboardRs.git
@@ -35,7 +49,9 @@ Le paquet est compilé à partir du dernier commit de ce clone (aucun téléchar
 avec un dépôt privé). Mise à jour : `git pull && makepkg -si` dans le même dossier.
 Désinstallation : `sudo pacman -R soundboard-rs-git`.
 
-Particularités Linux :
+## Particularités Linux
+
+Valables pour l'AppImage comme pour les paquets Arch :
 
 - **Raccourcis globaux** : lus directement sur le clavier (`/dev/input`), sans bloquer les touches :
   un raccourci sur « P » n'empêche pas d'écrire « p » dans Discord. Il faut être dans le groupe
@@ -72,6 +88,23 @@ compris ; modifications non commitées incluses via un commit temporaire dans le
 
 Chaque push lance une compilation Windows et un `makepkg` dans un conteneur Arch
 (GitHub Actions) ; les binaires sont disponibles dans les artefacts du workflow.
+
+### Publier une version
+
+1. Changer `version` dans `Cargo.toml` (ex. `0.2.0`), `cargo check` pour mettre `Cargo.lock`
+   à jour, commiter.
+2. `git tag v0.2.0 && git push origin master v0.2.0`
+
+Le workflow `release.yml` vérifie que le tag correspond à `Cargo.toml`, compile l'exe Windows,
+l'AppImage (Ubuntu 22.04, `packaging/appimage/build-appimage.sh`) et le paquet Arch
+(`packaging/arch-release/PKGBUILD`, depuis l'archive du tag), puis crée la release GitHub avec
+`SHA256SUMS.txt`.
+
+Signature (facultative pour l'instant, nécessaire pour la mise à jour automatique) : générer une
+fois une clé sans mot de passe avec `minisign -G -W -p packaging/minisign.pub -s minisign.key`,
+commiter `packaging/minisign.pub`, coller le contenu de `minisign.key` dans le secret GitHub
+`MINISIGN_SECRET_KEY` (*Settings › Secrets and variables › Actions*), puis garder `minisign.key`
+hors du dépôt. Le workflow ajoute alors `SHA256SUMS.txt.minisig`.
 
 ## Organisation
 
