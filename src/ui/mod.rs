@@ -67,6 +67,10 @@ pub struct SoundboardApp {
     next_update_check: Instant,
     /// Bandeau « nouvelle version » fermé (jusqu'au prochain démarrage).
     update_banner_hidden: bool,
+    /// Comment cette copie a été installée (MSI, AppImage, paquet…).
+    install_method: update::install::Method,
+    /// Téléchargement et installation d'une mise à jour en cours.
+    install_job: Option<update::install::Job>,
     #[cfg(target_os = "linux")]
     ctx: egui::Context,
     #[cfg(target_os = "linux")]
@@ -162,6 +166,8 @@ impl SoundboardApp {
             update_rx: None,
             next_update_check: Instant::now(),
             update_banner_hidden: false,
+            install_method: update::install::detect(),
+            install_job: None,
             #[cfg(target_os = "linux")]
             ctx: cc.egui_ctx.clone(),
             #[cfg(target_os = "linux")]
@@ -170,6 +176,8 @@ impl SoundboardApp {
             picked_rx,
         };
         app.sync_hotkeys();
+        update::install::cleanup_previous();
+        crate::applog::write(&format!("Version {} — mise à jour : {:?}", update::CURRENT, app.install_method));
         if loaded.imported {
             app.persist();
         }
@@ -310,12 +318,36 @@ impl SoundboardApp {
                 }
             }
         }
+        self.poll_install(ctx);
         if self.settings.check_updates {
             let now = Instant::now();
             if now >= self.next_update_check {
                 self.start_update_check(ctx);
             }
             ctx.request_repaint_after(self.next_update_check.saturating_duration_since(now));
+        }
+    }
+
+    fn start_install(&mut self, ctx: &egui::Context, version: &str) {
+        if self.install_job.is_none() && self.install_method.can_install() {
+            self.install_job = Some(update::install::spawn(self.install_method.clone(), version.to_string(), ctx.clone()));
+        }
+    }
+
+    /// Fin du téléchargement : relance programmée puis fermeture, ou message d'erreur.
+    fn poll_install(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.install_job else { return };
+        let result = match job.rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("installation interrompue".into()),
+        };
+        self.install_job = None;
+        match result.and_then(update::install::Ready::start) {
+            // La fermeture sauvegarde la config et retire le micro virtuel ; la nouvelle
+            // version démarre ensuite.
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => self.message("Mise à jour", format!("La mise à jour n'a pas pu être installée :\n{e}")),
         }
     }
 
@@ -333,8 +365,29 @@ impl SoundboardApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("⬆ Nouvelle version {} disponible", release.version)).strong());
                     ui.label(RichText::new(format!("(installée : {})", update::CURRENT)).weak());
+                    if let Some(job) = &self.install_job {
+                        let fraction = job.progress.fraction();
+                        let text = match fraction {
+                            Some(f) => format!("Téléchargement… {:.0} %", f * 100.0),
+                            None => "Téléchargement…".to_string(),
+                        };
+                        ui.add(egui::ProgressBar::new(fraction.unwrap_or(0.0)).desired_width(180.0).text(text));
+                    } else if self.install_method.can_install() {
+                        let tip = match self.install_method {
+                            update::install::Method::Pacman => {
+                                "Télécharge, vérifie et installe le paquet (mot de passe administrateur), puis relance l'application"
+                            }
+                            _ => "Télécharge et vérifie la nouvelle version, ferme l'application puis la relance",
+                        };
+                        if ui.button("Mettre à jour et redémarrer").on_hover_text(tip).clicked() {
+                            self.start_install(ctx, &release.version);
+                        }
+                    }
                     if ui.button("Voir la version").clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(&release.url));
+                    }
+                    if let update::install::Method::Manual(reason) = &self.install_method {
+                        ui.label(RichText::new("ⓘ").weak()).on_hover_text(format!("Mise à jour automatique indisponible : {reason}"));
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button("✕").on_hover_text("Masquer jusqu'au prochain démarrage").clicked() {

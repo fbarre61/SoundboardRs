@@ -3,6 +3,8 @@
 //! On lit la redirection de `…/releases/latest` (vers `…/releases/tag/vX.Y.Z`) sans la suivre :
 //! une seule petite requête, sans passer par l'API GitHub et sa limite de requêtes.
 
+pub mod install;
+
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 

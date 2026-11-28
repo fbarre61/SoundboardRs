@@ -8,7 +8,11 @@ Portage en Rust de la soundboard C# (sans la reconnaissance vocale pour l'instan
 - Raccourcis clavier globaux (actifs sans le focus) et raccourci « Stop All »
 - Sortie casque + injection des sons dans le micro pour Discord / TeamSpeak
 - Recherche des nouvelles versions sur GitHub au démarrage puis toutes les 12 h (bandeau dans la
-  fenêtre ; désactivable dans les paramètres)
+  fenêtre ; désactivable dans les paramètres). **Mettre à jour et redémarrer** télécharge la
+  nouvelle version dans le format installé (MSI, exe portable, AppImage, paquet Arch
+  `soundboard-rs` via `pkexec pacman -U`), vérifie la signature minisign de `SHA256SUMS.txt`
+  et l'empreinte du fichier, ferme l'application puis la relance. Le paquet
+  `soundboard-rs-git` et les compilations `cargo` se mettent à jour à la main.
 - Configuration dans `~/.soundboard/config.rs.json` ; la config de la version C# (`config.net.json`)
   est importée au premier lancement, sans être modifiée
 
