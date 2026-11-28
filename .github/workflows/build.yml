@@ -27,19 +27,21 @@ jobs:
       - name: Outils de compilation
         run: pacman -Syu --noconfirm --needed base-devel git sudo
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # historique complet : le PKGBUILD clone ce dépôt local
       - name: makepkg (PKGBUILD)
         run: |
           useradd -m builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
-          install -d -o builder /home/builder/pkg
-          install -o builder packaging/arch/PKGBUILD /home/builder/pkg/
-          cd /home/builder/pkg
+          # Copie appartenant à builder : git refuse de cloner un dépôt d'un autre utilisateur.
+          cp -a "$GITHUB_WORKSPACE" /home/builder/SoundboardRs
+          chown -R builder: /home/builder/SoundboardRs
+          cd /home/builder/SoundboardRs/packaging/arch
           sudo -u builder makepkg --syncdeps --noconfirm
-          sudo -u builder makepkg --printsrcinfo > /dev/null
           ls -l *.pkg.tar.zst
       - name: Contenu du paquet
-        run: pacman -Qlp /home/builder/pkg/*.pkg.tar.zst
+        run: pacman -Qlp /home/builder/SoundboardRs/packaging/arch/*.pkg.tar.zst
       - uses: actions/upload-artifact@v4
         with:
           name: soundboard-arch
-          path: /home/builder/pkg/*.pkg.tar.zst
+          path: /home/builder/SoundboardRs/packaging/arch/*.pkg.tar.zst

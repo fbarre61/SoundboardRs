@@ -1,7 +1,11 @@
 # Maintainer: fbarre61
 #
-# Installation :  makepkg -si   (depuis ce dossier)
-# Le paquet compile la dernière version de la branche master du dépôt GitHub.
+# Installation :  makepkg -si   (depuis ce dossier, dans un clone du dépôt)
+#
+# Le paquet compile le dernier commit du dépôt local qui contient ce PKGBUILD : pas de
+# téléchargement, donc fonctionne aussi avec un dépôt GitHub privé.
+# Mise à jour :   git pull && makepkg -si
+# (les modifications non commitées ne sont pas prises en compte)
 
 pkgname=soundboard-rs-git
 _appid=io.github.fbarre61.Soundboard
@@ -32,7 +36,8 @@ optdepends=(
 makedepends=('cargo' 'git')
 provides=('soundboard-rs')
 conflicts=('soundboard-rs')
-source=("$pkgname::git+$url.git")
+# Racine du dépôt : deux niveaux au-dessus de packaging/arch.
+source=("$pkgname::git+file://${startdir%/packaging/arch}")
 sha256sums=('SKIP')
 
 pkgver() {

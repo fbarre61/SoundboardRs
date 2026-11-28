@@ -22,7 +22,7 @@ paramètres, puis « CABLE Output » comme micro dans Discord.
 
 ## Arch Linux
 
-Installation (compile la dernière version de la branche `master`) :
+Installation :
 
 ```bash
 git clone https://github.com/fbarre61/SoundboardRs.git
@@ -31,7 +31,9 @@ makepkg -si
 ```
 
 L'application apparaît ensuite dans le menu (« Soundboard ») et se lance aussi avec `soundboard-rs`.
-Mise à jour : relancer `makepkg -si` dans le même dossier. Désinstallation : `sudo pacman -R soundboard-rs-git`.
+Le paquet est compilé à partir du dernier commit de ce clone (aucun téléchargement : fonctionne
+avec un dépôt privé). Mise à jour : `git pull && makepkg -si` dans le même dossier.
+Désinstallation : `sudo pacman -R soundboard-rs-git`.
 
 Particularités Linux :
 
