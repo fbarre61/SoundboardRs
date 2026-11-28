@@ -76,9 +76,164 @@ pub fn key_text(vk: u32) -> String {
     named.to_string()
 }
 
+/// Raccourci au format du portail XDG (spécification « shortcuts » de freedesktop) :
+/// modificateurs `CTRL`, `ALT`, `SHIFT`, `LOGO` puis nom de touche XKB, ex. `CTRL+SHIFT+F5`.
+pub fn portal_trigger(vk: u32, mods: u32) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (flag, name) in [(MOD_CTRL, "CTRL"), (MOD_ALT, "ALT"), (MOD_SHIFT, "SHIFT"), (MOD_WIN, "LOGO")] {
+        if mods & flag != 0 {
+            parts.push(name.into());
+        }
+    }
+    parts.push(xkb_name(vk));
+    parts.join("+")
+}
+
+/// Nom XKB (keysym) d'une touche virtuelle Windows.
+fn xkb_name(vk: u32) -> String {
+    let named = match vk {
+        0x30..=0x39 => return char::from_u32(vk).unwrap_or('0').to_string(),
+        0x41..=0x5A => return char::from_u32(vk + 0x20).unwrap_or('a').to_string(),
+        0x60..=0x69 => return format!("KP_{}", vk - 0x60),
+        0x70..=0x87 => return format!("F{}", vk - 0x6F),
+        0x08 => "BackSpace",
+        0x09 => "Tab",
+        0x0D => "Return",
+        0x13 => "Pause",
+        0x1B => "Escape",
+        0x20 => "space",
+        0x21 => "Prior",
+        0x22 => "Next",
+        0x23 => "End",
+        0x24 => "Home",
+        0x25 => "Left",
+        0x26 => "Up",
+        0x27 => "Right",
+        0x28 => "Down",
+        0x2C => "Print",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x6A => "KP_Multiply",
+        0x6B => "KP_Add",
+        0x6D => "KP_Subtract",
+        0x6E => "KP_Decimal",
+        0x6F => "KP_Divide",
+        0xAD => "XF86AudioMute",
+        0xAE => "XF86AudioLowerVolume",
+        0xAF => "XF86AudioRaiseVolume",
+        0xB0 => "XF86AudioNext",
+        0xB1 => "XF86AudioPrev",
+        0xB2 => "XF86AudioStop",
+        0xB3 => "XF86AudioPlay",
+        0xBA => "semicolon",
+        0xBB => "equal",
+        0xBC => "comma",
+        0xBD => "minus",
+        0xBE => "period",
+        0xBF => "slash",
+        0xC0 => "grave",
+        0xDB => "bracketleft",
+        0xDC => "backslash",
+        0xDD => "bracketright",
+        0xDE => "apostrophe",
+        _ => return key_text(vk),
+    };
+    named.to_string()
+}
+
+/// Code de touche virtuelle Windows d'une touche egui (capture dans la fenêtre, sous Linux).
+#[cfg_attr(windows, allow(dead_code))]
+pub fn vk_from_egui(key: eframe::egui::Key) -> Option<u32> {
+    use eframe::egui::Key as K;
+    let letters = [
+        K::A, K::B, K::C, K::D, K::E, K::F, K::G, K::H, K::I, K::J, K::K, K::L, K::M, K::N, K::O, K::P, K::Q, K::R,
+        K::S, K::T, K::U, K::V, K::W, K::X, K::Y, K::Z,
+    ];
+    if let Some(i) = letters.iter().position(|k| *k == key) {
+        return Some(0x41 + i as u32);
+    }
+    let digits = [K::Num0, K::Num1, K::Num2, K::Num3, K::Num4, K::Num5, K::Num6, K::Num7, K::Num8, K::Num9];
+    if let Some(i) = digits.iter().position(|k| *k == key) {
+        return Some(0x30 + i as u32);
+    }
+    let fkeys = [
+        K::F1, K::F2, K::F3, K::F4, K::F5, K::F6, K::F7, K::F8, K::F9, K::F10, K::F11, K::F12, K::F13, K::F14, K::F15,
+        K::F16, K::F17, K::F18, K::F19, K::F20, K::F21, K::F22, K::F23, K::F24,
+    ];
+    if let Some(i) = fkeys.iter().position(|k| *k == key) {
+        return Some(0x70 + i as u32);
+    }
+    Some(match key {
+        K::Backspace => 0x08,
+        K::Tab => 0x09,
+        K::Enter => 0x0D,
+        K::Escape => 0x1B,
+        K::Space => 0x20,
+        K::PageUp => 0x21,
+        K::PageDown => 0x22,
+        K::End => 0x23,
+        K::Home => 0x24,
+        K::ArrowLeft => 0x25,
+        K::ArrowUp => 0x26,
+        K::ArrowRight => 0x27,
+        K::ArrowDown => 0x28,
+        K::Insert => 0x2D,
+        K::Delete => 0x2E,
+        K::Semicolon => 0xBA,
+        K::Equals | K::Plus => 0xBB,
+        K::Comma => 0xBC,
+        K::Minus => 0xBD,
+        K::Period => 0xBE,
+        K::Slash => 0xBF,
+        K::Backtick => 0xC0,
+        K::OpenBracket => 0xDB,
+        K::Backslash => 0xDC,
+        K::CloseBracket => 0xDD,
+        K::Quote => 0xDE,
+        _ => return None,
+    })
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+pub fn mods_from_egui(m: eframe::egui::Modifiers) -> u32 {
+    let mut out = 0;
+    if m.ctrl {
+        out |= MOD_CTRL;
+    }
+    if m.alt {
+        out |= MOD_ALT;
+    }
+    if m.shift {
+        out |= MOD_SHIFT;
+    }
+    if m.mac_cmd {
+        out |= MOD_WIN;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portal_triggers() {
+        assert_eq!(portal_trigger(0x46, MOD_CTRL), "CTRL+f");
+        assert_eq!(portal_trigger(0x74, MOD_CTRL | MOD_SHIFT), "CTRL+SHIFT+F5");
+        assert_eq!(portal_trigger(0x63, MOD_WIN), "LOGO+KP_3");
+        assert_eq!(portal_trigger(0x20, MOD_ALT), "ALT+space");
+    }
+
+    #[test]
+    fn egui_keys() {
+        use eframe::egui::Key;
+        assert_eq!(vk_from_egui(Key::A), Some(0x41));
+        assert_eq!(vk_from_egui(Key::Num7), Some(0x37));
+        assert_eq!(vk_from_egui(Key::F9), Some(0x78));
+        assert_eq!(vk_from_egui(Key::Escape), Some(0x1B));
+        let m = eframe::egui::Modifiers { ctrl: true, shift: true, ..Default::default() };
+        assert_eq!(mods_from_egui(m), MOD_CTRL | MOD_SHIFT);
+    }
 
     #[test]
     fn labels() {

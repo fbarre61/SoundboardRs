@@ -2,7 +2,9 @@
 //!
 //! - Hors ligne (fichiers) : sinc de haute qualité via `rubato`.
 //! - En flux (sorties / micro) : interpolation linéaire, très légère, utilisée seulement quand
-//!   le périphérique ne tourne pas à 48 kHz.
+//!   le périphérique ne tourne pas à 48 kHz (backend Windows ; PipeWire convertit lui-même).
+
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
 

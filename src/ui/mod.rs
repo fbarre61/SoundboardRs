@@ -12,7 +12,7 @@ use eframe::egui::{
 };
 use eframe::egui::text::LayoutJob;
 
-use crate::audio::{AudioEngine, InjectionInfo, RATE, decoder};
+use crate::audio::{self, AudioEngine, InjectionInfo, RATE, decoder};
 use crate::config::{self, Loaded};
 use crate::hotkeys::{self, SoundBinding};
 use crate::model::{AppSettings, PlayMode, Sound, SoundLibrary};
@@ -95,7 +95,7 @@ impl SoundboardApp {
         };
 
         let mut injection = None;
-        if settings.mixing_engine_enabled && !settings.mic_device_name.is_empty() && !settings.virtual_cable_name.is_empty() {
+        if settings.mixing_engine_enabled && injection_configured(&settings) {
             match engine.start_injection(
                 &settings.mic_device_name,
                 &settings.virtual_cable_name,
@@ -150,7 +150,12 @@ impl SoundboardApp {
     fn sync_hotkeys(&self) {
         let global = self.settings.global_play_mode;
         let sounds = self.library.all().iter().filter(|s| s.has_hotkey()).map(|s| {
-            let binding = SoundBinding { sound_id: s.id.clone(), volume: s.volume, mode: s.effective_mode(global) };
+            let binding = SoundBinding {
+                sound_id: s.id.clone(),
+                name: s.name.clone(),
+                volume: s.volume,
+                mode: s.effective_mode(global),
+            };
             (s.hotkey_key_code, s.hotkey_modifiers, binding)
         });
         hotkeys::set_bindings(sounds, Some((self.settings.stop_all_key_code, self.settings.stop_all_modifiers)));
@@ -296,6 +301,25 @@ impl SoundboardApp {
             }
             self.pressed = None;
             self.dragging = false;
+        }
+    }
+
+    /// Sous Linux, aucune lecture globale du clavier : pendant le choix d'un raccourci, la touche
+    /// est lue dans la fenêtre.
+    fn feed_capture(&mut self, ctx: &egui::Context) {
+        if !hotkeys::CAPTURE_FROM_UI || !hotkeys::is_capturing() {
+            return;
+        }
+        let pressed = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
+                    hotkeys::keys::vk_from_egui(*key).map(|vk| (vk, hotkeys::keys::mods_from_egui(*modifiers)))
+                }
+                _ => None,
+            })
+        });
+        if let Some((vk, mods)) = pressed {
+            hotkeys::capture_key(vk, mods);
         }
     }
 
@@ -524,10 +548,13 @@ impl eframe::App for SoundboardApp {
         });
 
         self.finish_pointer(ctx);
+        self.feed_capture(ctx);
         self.show_dialog(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) {
             self.persist();
+            // Ferme les sorties (et retire le micro virtuel sous Linux).
+            self.engine.shutdown();
         }
         // Rafraîchit la couleur « en cours de lecture » tant qu'un son joue.
         if self.engine.any_playing() || self.pressed.is_some() {
@@ -539,8 +566,14 @@ impl eframe::App for SoundboardApp {
 fn injection_status(info: &InjectionInfo) -> String {
     format!(
         "Injection micro active — {} ➡ {} (latence ≈ {} ms)",
-        info.mic_name, info.cable_name, info.estimated_latency_ms
+        info.mic_name, info.virtual_mic, info.estimated_latency_ms
     )
+}
+
+/// Windows exige un micro et un câble virtuel choisis ; sous Linux, le micro par défaut convient
+/// et le micro virtuel est créé par l'application.
+fn injection_configured(s: &AppSettings) -> bool {
+    !audio::NEEDS_CABLE || (!s.mic_device_name.is_empty() && !s.virtual_cable_name.is_empty())
 }
 
 fn first_line(s: &str) -> &str {

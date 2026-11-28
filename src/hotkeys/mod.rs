@@ -1,14 +1,19 @@
-//! Raccourcis clavier globaux (actifs même quand la fenêtre n'a pas le focus) via un hook clavier
-//! bas niveau Windows, installé sur un thread dédié qui pompe ses messages.
+//! Raccourcis clavier globaux (actifs même quand la fenêtre n'a pas le focus).
 //!
-//! Le son est déclenché directement depuis le callback du hook (aucun aller-retour par
-//! l'interface) pour une latence minimale.
+//! - **Windows** : hook clavier bas niveau, installé sur un thread dédié qui pompe ses messages.
+//!   Le son est déclenché directement depuis le callback (latence minimale). Windows n'appelle pas
+//!   ce hook quand la fenêtre de la soundboard est au premier plan : dans ce cas, les touches sont
+//!   lues dans les messages de la fenêtre (sous-classement Win32) et suivent le même chemin.
+//! - **Linux (Wayland)** : aucune application ne peut lire le clavier globalement. Les raccourcis
+//!   sont déclarés au portail XDG `GlobalShortcuts` (KDE Plasma, GNOME 48+), qui signale leur
+//!   activation et leur relâchement. La capture d'un nouveau raccourci se fait dans la fenêtre.
 //!
-//! Windows n'appelle pas ce hook quand la fenêtre de la soundboard est au premier plan.
-//! Dans ce cas, les touches sont lues dans les messages de la fenêtre (sous-classement Win32)
-//! et suivent exactement le même chemin.
+//! Les raccourcis sont toujours enregistrés en codes de touche virtuelle Windows + modificateurs,
+//! pour garder un format de configuration unique.
 
 pub mod keys;
+#[cfg(target_os = "linux")]
+mod portal;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -17,9 +22,17 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::audio::AudioEngine;
 use crate::model::PlayMode;
 
+/// Identifiant d'application (fichier .desktop, app_id Wayland, portail).
+pub const APP_ID: &str = "io.github.fbarre61.Soundboard";
+
+/// Vrai quand la capture d'un raccourci doit être alimentée par l'interface (pas d'accès global
+/// au clavier sous Wayland).
+pub const CAPTURE_FROM_UI: bool = !cfg!(windows);
+
 #[derive(Clone)]
 pub struct SoundBinding {
     pub sound_id: String,
+    pub name: String,
     pub volume: f32,
     pub mode: PlayMode,
 }
@@ -30,11 +43,23 @@ enum Action {
     StopAll,
 }
 
+/// Raccourci tel que déclaré au portail XDG (Linux).
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct PortalShortcut {
+    id: String,
+    description: String,
+    trigger: String,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 struct HookState {
     engine: Arc<AudioEngine>,
     press: RwLock<HashMap<(u32, u32), Action>>,
     /// Sons en mode Maintien, par touche (le relâchement ignore les modificateurs).
     release: RwLock<HashMap<u32, Vec<String>>>,
+    /// Actions par identifiant de raccourci du portail.
+    by_id: RwLock<HashMap<String, Action>>,
     pressed: Mutex<HashSet<u32>>,
     capture: Mutex<Option<Sender<(u32, u32)>>>,
     repaint: OnceLock<eframe::egui::Context>,
@@ -46,12 +71,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Installe le hook. Retourne une erreur si Windows le refuse (les raccourcis sont alors inactifs).
+/// Active les raccourcis globaux. Retourne une erreur s'ils sont indisponibles.
 pub fn install(engine: Arc<AudioEngine>) -> Result<(), String> {
     let state = HookState {
         engine,
         press: RwLock::default(),
         release: RwLock::default(),
+        by_id: RwLock::default(),
         pressed: Mutex::default(),
         capture: Mutex::default(),
         repaint: OnceLock::new(),
@@ -63,16 +89,25 @@ pub fn install(engine: Arc<AudioEngine>) -> Result<(), String> {
 }
 
 /// Branche les raccourcis sur la fenêtre principale : rafraîchissement de l'interface après un
-/// déclenchement, et lecture des touches quand la fenêtre a le focus.
+/// déclenchement et, sous Windows, lecture des touches quand la fenêtre a le focus.
 pub fn attach_window(cc: &eframe::CreationContext<'_>) {
     let Some(s) = STATE.get() else { return };
     let _ = s.repaint.set(cc.egui_ctx.clone());
 
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match cc.window_handle().map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(w)) => platform::watch_window(w.hwnd.get()),
-        _ => crate::applog::write("Fenêtre Win32 introuvable : raccourcis inactifs quand la fenêtre a le focus."),
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match cc.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(w)) => platform::watch_window(w.hwnd.get()),
+            _ => crate::applog::write("Fenêtre Win32 introuvable : raccourcis inactifs quand la fenêtre a le focus."),
+        }
     }
+}
+
+fn sound_shortcut_id(sound_id: &str, vk: u32, mods: u32) -> String {
+    // La touche fait partie de l'identifiant : le portail mémorise le raccourci choisi par
+    // identifiant, un nouvel identifiant lui fait donc reprendre la touche proposée.
+    format!("son-{sound_id}-{vk:x}-{mods}")
 }
 
 /// Remplace toutes les associations.
@@ -80,6 +115,9 @@ pub fn set_bindings(sounds: impl IntoIterator<Item = (u32, u32, SoundBinding)>, 
     let Some(s) = STATE.get() else { return };
     let mut press = HashMap::new();
     let mut release: HashMap<u32, Vec<String>> = HashMap::new();
+    let mut by_id = HashMap::new();
+    let mut portal = Vec::new();
+
     for (vk, mods, binding) in sounds {
         if vk == 0 {
             continue;
@@ -87,13 +125,29 @@ pub fn set_bindings(sounds: impl IntoIterator<Item = (u32, u32, SoundBinding)>, 
         if binding.mode == PlayMode::Hold {
             release.entry(vk).or_default().push(binding.sound_id.clone());
         }
+        let id = sound_shortcut_id(&binding.sound_id, vk, mods);
+        portal.push(PortalShortcut {
+            id: id.clone(),
+            description: format!("Jouer « {} »", binding.name),
+            trigger: keys::portal_trigger(vk, mods),
+        });
+        by_id.insert(id, Action::Sound(binding.clone()));
         press.insert((vk, mods), Action::Sound(binding));
     }
     if let Some((vk, mods)) = stop_all.filter(|(vk, _)| *vk != 0) {
+        let id = format!("stop-all-{vk:x}-{mods}");
+        portal.push(PortalShortcut {
+            id: id.clone(),
+            description: "Arrêter tous les sons".into(),
+            trigger: keys::portal_trigger(vk, mods),
+        });
+        by_id.insert(id, Action::StopAll);
         press.insert((vk, mods), Action::StopAll);
     }
     *s.press.write().unwrap_or_else(|e| e.into_inner()) = press;
     *s.release.write().unwrap_or_else(|e| e.into_inner()) = release;
+    *s.by_id.write().unwrap_or_else(|e| e.into_inner()) = by_id;
+    platform::bindings_changed(portal);
 }
 
 /// La prochaine touche (hors modificateurs) est capturée au lieu de déclencher un son.
@@ -110,6 +164,22 @@ pub fn cancel_capture() {
     }
 }
 
+pub fn is_capturing() -> bool {
+    STATE.get().is_some_and(|s| lock(&s.capture).is_some())
+}
+
+/// Touche lue par l'interface pendant une capture (Linux).
+pub fn capture_key(vk: u32, mods: u32) {
+    let Some(s) = STATE.get() else { return };
+    if vk == 0 || keys::is_modifier(vk) {
+        return;
+    }
+    if let Some(tx) = lock(&s.capture).take() {
+        let _ = tx.send((vk, mods));
+        s.repaint();
+    }
+}
+
 impl HookState {
     fn repaint(&self) {
         if let Some(ctx) = self.repaint.get() {
@@ -117,8 +187,9 @@ impl HookState {
         }
     }
 
-    /// Appui sur une touche, vu par le hook ou par la fenêtre. Les deux sources partagent
-    /// l'ensemble `pressed` : un même appui n'est jamais traité deux fois.
+    /// Appui sur une touche, vu par le hook ou par la fenêtre (Windows). Les deux sources
+    /// partagent l'ensemble `pressed` : un même appui n'est jamais traité deux fois.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn key_down(&self, vk: u32, mods: u32) {
         // `insert` retourne false si la touche est déjà enfoncée : répétition automatique de l'OS.
         // On l'ignore pour qu'un son en mode Maintien ne redémarre pas en boucle.
@@ -139,6 +210,7 @@ impl HookState {
         self.repaint();
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn key_up(&self, vk: u32) {
         if !lock(&self.pressed).remove(&vk) {
             return; // relâchement déjà traité par l'autre source
@@ -153,9 +225,38 @@ impl HookState {
     }
 
     /// Oublie une touche marquée enfoncée (son relâchement a été manqué).
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn forget(&self, vk: u32) {
         lock(&self.pressed).remove(&vk);
     }
+
+    /// Raccourci du portail activé (`active`) ou relâché (Linux).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn shortcut(&self, id: &str, active: bool) {
+        if lock(&self.capture).is_some() {
+            return; // l'utilisateur est en train de choisir une touche
+        }
+        let action = self.by_id.read().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
+        match (action, active) {
+            (Some(Action::Sound(b)), true) => self.engine.press(&b.sound_id, b.volume, b.mode),
+            (Some(Action::Sound(b)), false) => self.engine.release(&b.sound_id, b.mode),
+            (Some(Action::StopAll), true) => self.engine.stop_all(),
+            _ => return,
+        }
+        self.repaint();
+    }
+}
+
+#[cfg(target_os = "linux")]
+use portal as platform;
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod platform {
+    pub fn start() -> Result<(), String> {
+        Err("raccourcis globaux non pris en charge sur ce système".into())
+    }
+
+    pub fn bindings_changed(_list: Vec<super::PortalShortcut>) {}
 }
 
 #[cfg(windows)]
@@ -198,6 +299,9 @@ mod platform {
             .map_err(|e| e.to_string())?;
         rx.recv().map_err(|e| e.to_string())?
     }
+
+    /// Le hook lit directement les touches : rien à déclarer au système.
+    pub fn bindings_changed(_list: Vec<super::PortalShortcut>) {}
 
     /// Intercepte les messages clavier de la fenêtre principale (à appeler depuis son thread).
     pub fn watch_window(hwnd: isize) {
@@ -269,11 +373,3 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
-mod platform {
-    pub fn start() -> Result<(), String> {
-        Err("raccourcis globaux disponibles uniquement sous Windows".into())
-    }
-
-    pub fn watch_window(_hwnd: isize) {}
-}

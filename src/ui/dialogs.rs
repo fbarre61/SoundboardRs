@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, Key, RichText, Ui};
 
 use super::{SoundboardApp, first_line, injection_status};
-use crate::audio::DeviceLists;
+use crate::audio::{self, DeviceInfo, DeviceLists};
 use crate::hotkeys::{self, keys};
 use crate::model::{PlayMode, Sound};
 
 const NO_FOLDER: &str = "(Sans dossier)";
 const NEW_FOLDER: &str = "+ Nouveau dossier...";
-const DEFAULT_OUTPUT: &str = "(Sortie Windows par défaut)";
+const DEFAULT_OUTPUT: &str = "(Sortie par défaut du système)";
+const DEFAULT_MIC: &str = "(Micro par défaut du système)";
 
 pub enum Dialog {
     Message { title: String, text: String },
@@ -44,13 +45,19 @@ pub struct SettingsDraft {
     local_on_open: f32,
 }
 
-/// Premier nom de la liste qui contient `saved` (insensible à la casse), sinon vide.
-fn match_device(options: &[String], saved: &str) -> String {
+/// Identifiant du premier périphérique dont l'identifiant ou le libellé contient `saved`
+/// (insensible à la casse), sinon vide.
+fn match_device(options: &[DeviceInfo], saved: &str) -> String {
     let s = saved.trim().to_lowercase();
     if s.is_empty() {
         return String::new();
     }
-    options.iter().find(|o| o.to_lowercase().contains(&s)).cloned().unwrap_or_default()
+    options
+        .iter()
+        .find(|o| o.id.to_lowercase() == s)
+        .or_else(|| options.iter().find(|o| o.id.to_lowercase().contains(&s) || o.label.to_lowercase().contains(&s)))
+        .map(|o| o.id.clone())
+        .unwrap_or_default()
 }
 
 fn modal(ctx: &egui::Context, title: &str, add: impl FnOnce(&mut Ui)) {
@@ -80,14 +87,19 @@ fn text_field(ui: &mut Ui, text: &mut String, first: bool) {
     }
 }
 
-fn device_combo(ui: &mut Ui, id: &str, value: &mut String, options: &[String], default_label: Option<&str>) {
-    let shown = if value.is_empty() { default_label.unwrap_or("(aucun)").to_string() } else { value.clone() };
+/// Liste déroulante de périphériques : affiche le libellé, enregistre l'identifiant.
+fn device_combo(ui: &mut Ui, id: &str, value: &mut String, options: &[DeviceInfo], default_label: Option<&str>) {
+    let shown = if value.is_empty() {
+        default_label.unwrap_or("(aucun)").to_string()
+    } else {
+        options.iter().find(|o| o.id == *value).map_or_else(|| value.clone(), |o| o.label.clone())
+    };
     egui::ComboBox::from_id_salt(id).width(320.0).selected_text(shown).show_ui(ui, |ui| {
         if let Some(d) = default_label {
             ui.selectable_value(value, String::new(), d);
         }
         for o in options {
-            ui.selectable_value(value, o.clone(), o);
+            ui.selectable_value(value, o.id.clone(), &o.label);
         }
     });
 }
@@ -294,6 +306,8 @@ impl SoundboardApp {
 
     /// Retourne true quand la fenêtre doit se fermer.
     fn settings_ui(&mut self, ui: &mut Ui, d: &mut SettingsDraft) -> bool {
+        // Lu avant la capture : Échap peut être la touche choisie, pas une demande de fermeture.
+        let esc = d.capture.is_none() && ui.input(|i| i.key_pressed(Key::Escape));
         if let Some(key) = d.capture.as_ref().and_then(|r| r.try_recv().ok()) {
             (d.stop_key, d.stop_mods) = key;
             d.capture = None;
@@ -301,12 +315,15 @@ impl SoundboardApp {
 
         egui::Grid::new("settings_grid").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
             ui.label("Microphone réel :");
-            device_combo(ui, "mic", &mut d.mic, &d.devices.inputs, None);
+            let default_mic = (!audio::NEEDS_CABLE).then_some(DEFAULT_MIC);
+            device_combo(ui, "mic", &mut d.mic, &d.devices.inputs, default_mic);
             ui.end_row();
 
-            ui.label("Câble virtuel (sortie) :");
-            device_combo(ui, "cable", &mut d.cable, &d.devices.outputs, None);
-            ui.end_row();
+            if audio::NEEDS_CABLE {
+                ui.label("Câble virtuel (sortie) :");
+                device_combo(ui, "cable", &mut d.cable, &d.devices.outputs, None);
+                ui.end_row();
+            }
 
             ui.label("Sortie casque :");
             device_combo(ui, "output", &mut d.output, &d.devices.outputs, Some(DEFAULT_OUTPUT));
@@ -315,9 +332,12 @@ impl SoundboardApp {
             ui.label("Injection Discord :");
             ui.vertical(|ui| {
                 ui.checkbox(&mut d.inject, "Activer l'injection micro");
-                ui.label(
-                    RichText::new("Installez VB-CABLE, puis sélectionnez « CABLE Input » comme câble virtuel.").weak().small(),
-                );
+                let help = if audio::NEEDS_CABLE {
+                    "Installez VB-CABLE, puis sélectionnez « CABLE Input » comme câble virtuel."
+                } else {
+                    "Crée un micro virtuel « Soundboard Micro » (votre voix + les sons) à choisir dans Discord."
+                };
+                ui.label(RichText::new(help).weak().small());
             });
             ui.end_row();
 
@@ -369,7 +389,6 @@ impl SoundboardApp {
         ui.add_space(8.0);
         ui.checkbox(&mut d.dark, "Thème sombre");
 
-        let esc = d.capture.is_none() && ui.input(|i| i.key_pressed(Key::Escape));
         ui.add_space(12.0);
         let (mut ok, mut cancel) = (false, esc);
         ui.horizontal(|ui| {
@@ -417,14 +436,14 @@ impl SoundboardApp {
         self.engine.stop_injection();
         self.injection = None;
         let s = &self.settings;
-        if s.mixing_engine_enabled && !s.mic_device_name.is_empty() && !s.virtual_cable_name.is_empty() {
+        if s.mixing_engine_enabled && super::injection_configured(s) {
             match self.engine.start_injection(&s.mic_device_name, &s.virtual_cable_name, s.latency_ms, s.injection_sound_gain) {
                 Ok(info) => {
                     self.message(
                         "Injection démarrée",
                         format!(
-                            "Injection active !\nDans Discord/TeamSpeak, sélectionnez la sortie du câble\n(ex. « CABLE Output ») comme microphone.\n\nLatence estimée micro → câble : ≈ {} ms",
-                            info.estimated_latency_ms
+                            "Injection active !\nDans Discord/TeamSpeak, sélectionnez\n« {} »\ncomme microphone.\n\nLatence estimée : ≈ {} ms",
+                            info.virtual_mic, info.estimated_latency_ms
                         ),
                     );
                     self.injection = Some(info);
@@ -446,12 +465,26 @@ impl SoundboardApp {
 #[cfg(test)]
 mod tests {
     use super::match_device;
+    use crate::audio::DeviceInfo;
 
     #[test]
     fn device_matching_is_partial_and_case_insensitive() {
-        let devices = vec!["Haut-parleurs (Realtek)".to_string(), "CABLE Input (VB-Audio Virtual Cable)".to_string()];
-        assert_eq!(match_device(&devices, "cable input"), devices[1]);
+        let devices = vec![
+            DeviceInfo::same("Haut-parleurs (Realtek)".into()),
+            DeviceInfo::same("CABLE Input (VB-Audio Virtual Cable)".into()),
+        ];
+        assert_eq!(match_device(&devices, "cable input"), devices[1].id);
         assert_eq!(match_device(&devices, ""), "");
         assert_eq!(match_device(&devices, "Inconnu"), "");
+    }
+
+    #[test]
+    fn device_matching_uses_id_or_label() {
+        let devices = vec![
+            DeviceInfo { id: "alsa_input.usb-Logitech".into(), label: "PRO X 2 Micro".into() },
+            DeviceInfo { id: "alsa_input.pci-analog".into(), label: "Micro interne".into() },
+        ];
+        assert_eq!(match_device(&devices, "alsa_input.pci-analog"), "alsa_input.pci-analog");
+        assert_eq!(match_device(&devices, "pro x 2"), "alsa_input.usb-Logitech");
     }
 }

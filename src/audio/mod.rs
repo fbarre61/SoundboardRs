@@ -1,24 +1,95 @@
 //! Lecture des sons : dans le casque (mixeur local) et, si l'injection est active, dans le
-//! câble virtuel avec la voix du micro. Les sons sont décodés une fois en mémoire au
-//! chargement : un déclenchement ne touche jamais le disque.
+//! micro avec la voix. Les sons sont décodés une fois en mémoire au chargement : un
+//! déclenchement ne touche jamais le disque.
+//!
+//! Backends : WASAPI (`cpal`) sous Windows, PipeWire (`pacat` / `pactl`) sous Linux.
 
 pub mod decoder;
 mod mixer;
 mod resample;
+#[cfg(target_os = "linux")]
+mod pulse;
+#[cfg(windows)]
 mod streams;
 
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 
-pub use streams::{DeviceLists, InjectionInfo};
 use mixer::Mixer;
-use streams::Command;
 
 use crate::model::PlayMode;
 
 /// Format interne unique : float 32 bits, mono, 48 kHz.
 pub const RATE: u32 = 48_000;
+
+/// Windows a besoin d'un câble virtuel installé (VB-CABLE) ; sous Linux, l'application crée
+/// elle-même un micro virtuel PipeWire.
+pub const NEEDS_CABLE: bool = cfg!(windows);
+
+pub struct InjectionInfo {
+    pub mic_name: String,
+    /// Périphérique à choisir comme micro dans Discord / TeamSpeak.
+    pub virtual_mic: String,
+    pub estimated_latency_ms: u32,
+}
+
+/// Périphérique audio : identifiant enregistré dans la config et libellé affiché.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub label: String,
+}
+
+impl DeviceInfo {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn same(name: String) -> Self {
+        Self { id: name.clone(), label: name }
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct DeviceLists {
+    pub inputs: Vec<DeviceInfo>,
+    pub outputs: Vec<DeviceInfo>,
+}
+
+// `cable` ne sert qu'à Windows : sous Linux, le micro virtuel est créé par l'application.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Command {
+    ListDevices(Sender<DeviceLists>),
+    StartLocal { device: String, latency_ms: u32, reply: Sender<Result<String, String>> },
+    StartInjection { mic: String, cable: String, latency_ms: u32, sounds: Arc<Mixer>, reply: Sender<Result<InjectionInfo, String>> },
+    StopInjection(Sender<()>),
+    /// Ferme tous les flux (et, sous Linux, retire le micro virtuel).
+    Shutdown(Sender<()>),
+}
+
+fn run_backend(rx: Receiver<Command>, local: Arc<Mixer>) {
+    #[cfg(windows)]
+    streams::run(rx, local);
+    #[cfg(target_os = "linux")]
+    pulse::run(rx, local);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    unsupported::run(rx, local);
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod unsupported {
+    use super::*;
+
+    pub fn run(rx: Receiver<Command>, _local: Arc<Mixer>) {
+        const MSG: &str = "Système non supporté";
+        for cmd in rx {
+            match cmd {
+                Command::ListDevices(r) => drop(r.send(DeviceLists::default())),
+                Command::StartLocal { reply, .. } => drop(reply.send(Err(MSG.into()))),
+                Command::StartInjection { reply, .. } => drop(reply.send(Err(MSG.into()))),
+                Command::StopInjection(r) | Command::Shutdown(r) => drop(r.send(())),
+            }
+        }
+    }
+}
 
 pub struct AudioEngine {
     pcm: RwLock<HashMap<String, Arc<[f32]>>>,
@@ -34,7 +105,7 @@ impl AudioEngine {
         let mixer = local.clone();
         std::thread::Builder::new()
             .name("audio".into())
-            .spawn(move || streams::run(rx, mixer))
+            .spawn(move || run_backend(rx, mixer))
             .expect("création du thread audio");
         Arc::new(Self { pcm: RwLock::default(), local, injection: RwLock::default(), cmd: tx })
     }
@@ -81,6 +152,15 @@ impl AudioEngine {
         let (tx, rx) = mpsc::channel();
         let _ = self.cmd.send(Command::StopInjection(tx));
         let _ = rx.recv();
+    }
+
+    /// Ferme proprement les sorties (à appeler à la fermeture de l'application).
+    pub fn shutdown(&self) {
+        *self.injection.write().unwrap_or_else(|e| e.into_inner()) = None;
+        let (tx, rx) = mpsc::channel();
+        if self.cmd.send(Command::Shutdown(tx)).is_ok() {
+            let _ = rx.recv();
+        }
     }
 
     pub fn set_injection_gain(&self, gain: f32) {

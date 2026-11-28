@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Soundboard
+GenericName=Table de mixage de sons
+Comment=Jouer des sons au clavier, dans le casque et dans le micro (Discord)
+Exec=soundboard-rs
+Icon=io.github.fbarre61.Soundboard
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=soundboard;son;discord;micro;raccourci;
+StartupWMClass=io.github.fbarre61.Soundboard

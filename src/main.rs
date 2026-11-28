@@ -19,6 +19,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Soundboard")
+            // Doit correspondre au fichier .desktop (icône, portail des raccourcis sous Linux).
+            .with_app_id(hotkeys::APP_ID)
             .with_inner_size([w, h])
             .with_min_inner_size([520.0, 300.0])
             .with_drag_and_drop(true),

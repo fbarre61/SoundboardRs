@@ -1,0 +1,283 @@
+//! Backend audio Linux (PipeWire, via les outils de compatibilité PulseAudio).
+//!
+//! - Chaque sortie est un processus `pacat` qui lit du PCM float mono 48 kHz sur son entrée
+//!   standard. Un thread y écrit le mixage en continu ; le tampon du tube est réduit à 4 Kio
+//!   pour garder une latence faible.
+//! - L'injection crée un micro virtuel « Soundboard Micro » avec `pactl` :
+//!
+//!   ```text
+//!   micro réel ──(module-loopback)──┐
+//!                                   ├──► soundboard_mix (null-sink) ──.monitor──► Soundboard Micro
+//!   sons (pacat) ───────────────────┘                                  (module-remap-source)
+//!   ```
+//!
+//!   Discord / TeamSpeak n'a plus qu'à utiliser « Soundboard Micro » comme microphone.
+
+use std::io::{Read, Write};
+use std::process::{Child, ChildStdin, Command as Process, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use super::mixer::Mixer;
+use super::{Command, DeviceInfo, DeviceLists, InjectionInfo, RATE};
+use crate::applog;
+
+const MIX_SINK: &str = "soundboard_mix";
+const MIC_SOURCE: &str = "soundboard_mic";
+const MIC_LABEL: &str = "Soundboard Micro";
+/// Tout ce que l'application crée dans PipeWire porte ce préfixe.
+const PREFIX: &str = "soundboard_";
+
+pub fn run(rx: Receiver<Command>, local: Arc<Mixer>) {
+    // Un arrêt brutal précédent a pu laisser un micro virtuel orphelin.
+    VirtualMic::remove_stale();
+
+    let mut local_out: Option<PacatStream> = None;
+    let mut injection: Option<(VirtualMic, PacatStream)> = None;
+
+    for cmd in rx {
+        match cmd {
+            Command::ListDevices(reply) => {
+                let _ = reply.send(list_devices());
+            }
+            Command::StartLocal { device, latency_ms, reply } => {
+                local_out = None;
+                let label = if device.is_empty() { "Sortie par défaut".to_string() } else { device.clone() };
+                let result = PacatStream::start(&device, latency_ms, local.clone(), "Sons").map(|s| {
+                    local_out = Some(s);
+                    label
+                });
+                let _ = reply.send(result);
+            }
+            Command::StartInjection { mic, cable: _, latency_ms, sounds, reply } => {
+                injection = None;
+                let result = VirtualMic::create(&mic, latency_ms).and_then(|vm| {
+                    let out = PacatStream::start(MIX_SINK, latency_ms, sounds, "Sons (micro)")?;
+                    injection = Some((vm, out));
+                    Ok(InjectionInfo {
+                        mic_name: if mic.is_empty() { "micro par défaut".into() } else { mic.clone() },
+                        virtual_mic: MIC_LABEL.into(),
+                        // Boucle micro + tampon de pacat + période PipeWire.
+                        estimated_latency_ms: latency_ms * 2 + 10,
+                    })
+                });
+                let _ = reply.send(result);
+            }
+            Command::StopInjection(reply) => {
+                injection = None;
+                let _ = reply.send(());
+            }
+            Command::Shutdown(reply) => {
+                drop(injection.take());
+                drop(local_out.take());
+                let _ = reply.send(());
+                return;
+            }
+        }
+    }
+}
+
+// ── pactl ───────────────────────────────────────────────────────────────────
+
+fn pactl(args: &[&str]) -> Result<String, String> {
+    let out = Process::new("pactl")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("pactl introuvable ({e}). Installez les paquets libpulse et pipewire-pulse."))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(format!("pactl {} : {err}", args.first().copied().unwrap_or_default()))
+    }
+}
+
+/// Liste les sources (`sources`) ou sorties (`sinks`) PipeWire, sans les nôtres ni les moniteurs.
+fn list_nodes(kind: &str) -> Vec<DeviceInfo> {
+    // Format JSON (pactl ≥ 16) pour avoir les descriptions lisibles.
+    if let Ok(json) = pactl(&["--format=json", "list", kind]) {
+        if let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(&json) {
+            return items
+                .iter()
+                .filter_map(|item| {
+                    let id = item.get("name")?.as_str()?.to_string();
+                    let label = item.get("description").and_then(|d| d.as_str()).unwrap_or(&id).to_string();
+                    Some(DeviceInfo { id, label })
+                })
+                .filter(|d| !d.id.starts_with(PREFIX) && !d.id.ends_with(".monitor"))
+                .collect();
+        }
+    }
+    // Repli : `pactl list short` (noms techniques seulement).
+    pactl(&["list", "short", kind])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split('\t').nth(1))
+        .filter(|n| !n.starts_with(PREFIX) && !n.ends_with(".monitor"))
+        .map(|n| DeviceInfo::same(n.to_string()))
+        .collect()
+}
+
+fn list_devices() -> DeviceLists {
+    DeviceLists { inputs: list_nodes("sources"), outputs: list_nodes("sinks") }
+}
+
+/// Modules PipeWire qui forment le micro virtuel ; retirés quand la valeur est détruite.
+struct VirtualMic {
+    modules: Vec<String>,
+}
+
+impl VirtualMic {
+    fn create(mic: &str, latency_ms: u32) -> Result<Self, String> {
+        let mut vm = VirtualMic { modules: Vec::new() };
+        vm.load(&[
+            "module-null-sink",
+            &format!("sink_name={MIX_SINK}"),
+            "sink_properties=device.description=\"Soundboard (mixage)\"",
+            "channels=1",
+            &format!("rate={RATE}"),
+        ])?;
+        let source = if mic.is_empty() { "@DEFAULT_SOURCE@" } else { mic };
+        vm.load(&[
+            "module-loopback",
+            &format!("source={source}"),
+            &format!("sink={MIX_SINK}"),
+            &format!("latency_msec={latency_ms}"),
+            "source_dont_move=true",
+            "sink_dont_move=true",
+        ])?;
+        vm.load(&[
+            "module-remap-source",
+            &format!("master={MIX_SINK}.monitor"),
+            &format!("source_name={MIC_SOURCE}"),
+            &format!("source_properties=device.description=\"{MIC_LABEL}\""),
+        ])?;
+        Ok(vm)
+    }
+
+    /// Charge un module ; `vm` est détruit (et les modules déjà chargés retirés) en cas d'erreur.
+    fn load(&mut self, args: &[&str]) -> Result<(), String> {
+        let mut full = vec!["load-module"];
+        full.extend_from_slice(args);
+        let id = pactl(&full)?.trim().to_string();
+        self.modules.push(id);
+        Ok(())
+    }
+
+    /// Retire les modules d'une exécution précédente qui n'a pas pu nettoyer.
+    fn remove_stale() {
+        let Ok(list) = pactl(&["list", "short", "modules"]) else { return };
+        for line in list.lines().filter(|l| l.contains(MIX_SINK) || l.contains(MIC_SOURCE)) {
+            if let Some(id) = line.split('\t').next() {
+                let _ = pactl(&["unload-module", id]);
+            }
+        }
+    }
+}
+
+impl Drop for VirtualMic {
+    fn drop(&mut self) {
+        // Ordre inverse : la source virtuelle d'abord, le mixeur en dernier.
+        for id in self.modules.iter().rev() {
+            if let Err(e) = pactl(&["unload-module", id]) {
+                applog::write(&format!("Impossible de retirer le module {id} : {e}"));
+            }
+        }
+    }
+}
+
+// ── pacat ───────────────────────────────────────────────────────────────────
+
+/// Un processus `pacat` alimenté en continu par un mixeur.
+struct PacatStream {
+    child: Child,
+    stop: Arc<AtomicBool>,
+    writer: Option<JoinHandle<()>>,
+}
+
+impl PacatStream {
+    /// `device` vide = sortie par défaut.
+    fn start(device: &str, latency_ms: u32, mixer: Arc<Mixer>, stream_name: &str) -> Result<Self, String> {
+        let mut cmd = Process::new("pacat");
+        cmd.args([
+            "--playback",
+            "--raw",
+            "--format=float32le",
+            &format!("--rate={RATE}"),
+            "--channels=1",
+            &format!("--latency-msec={latency_ms}"),
+            "--client-name=Soundboard",
+            &format!("--stream-name={stream_name}"),
+        ]);
+        if !device.is_empty() {
+            cmd.arg(format!("--device={device}"));
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("pacat introuvable ({e}). Installez les paquets libpulse et pipewire-pulse."))?;
+
+        let stdin = child.stdin.take().ok_or("pacat : pas d'entrée standard")?;
+        shrink_pipe(&stdin);
+
+        // pacat échoue tout de suite si la sortie demandée n'existe pas.
+        std::thread::sleep(Duration::from_millis(150));
+        if let Ok(Some(status)) = child.try_wait() {
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = e.read_to_string(&mut err);
+            }
+            return Err(format!("pacat s'est arrêté ({status}) : {}", err.trim()));
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let writer = std::thread::Builder::new()
+            .name(format!("pacat-{stream_name}"))
+            .spawn(move || feed(stdin, mixer, flag))
+            .map_err(|e| e.to_string())?;
+        Ok(Self { child, stop, writer: Some(writer) })
+    }
+}
+
+/// Écrit le mixage dans le tube ; l'écriture bloque quand pacat a assez de données, ce qui cale
+/// naturellement le rythme sur l'horloge de la carte son.
+fn feed(mut stdin: ChildStdin, mixer: Arc<Mixer>, stop: Arc<AtomicBool>) {
+    let mut samples = [0f32; 256];
+    let mut bytes = [0u8; 256 * 4];
+    while !stop.load(Ordering::Relaxed) {
+        mixer.read(&mut samples);
+        for (chunk, s) in bytes.chunks_exact_mut(4).zip(samples) {
+            chunk.copy_from_slice(&s.to_le_bytes());
+        }
+        if stdin.write_all(&bytes).is_err() {
+            break; // pacat arrêté
+        }
+    }
+}
+
+/// Réduit le tampon du tube (64 Kio par défaut ≈ 340 ms de son) à 4 Kio ≈ 21 ms.
+fn shrink_pipe(stdin: &ChildStdin) {
+    use std::os::fd::AsRawFd;
+    // SAFETY : descripteur valide possédé par `stdin` ; F_SETPIPE_SZ ne fait que changer la taille.
+    unsafe {
+        libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 4096);
+    }
+}
+
+impl Drop for PacatStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(w) = self.writer.take() {
+            let _ = w.join();
+        }
+    }
+}

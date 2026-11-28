@@ -1,3 +1,5 @@
+//! Backend audio Windows (WASAPI via `cpal`).
+//!
 //! Thread audio : possède les flux `cpal` (qui ne peuvent pas changer de thread) et exécute les
 //! commandes envoyées par [`super::AudioEngine`].
 //!
@@ -5,35 +7,16 @@
 //! fenêtre (qui initialise COM en mode STA sur le thread d'interface).
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Device, FromSample, Host, SampleFormat, SizedSample, Stream, StreamConfig};
 
-use super::RATE;
 use super::mixer::Mixer;
 use super::resample::{MonoSource, PullResampler, PushResampler};
+use super::{Command, DeviceInfo, DeviceLists, InjectionInfo, RATE};
 use crate::applog;
-
-pub struct InjectionInfo {
-    pub mic_name: String,
-    pub cable_name: String,
-    pub estimated_latency_ms: u32,
-}
-
-#[derive(Default, Clone)]
-pub struct DeviceLists {
-    pub inputs: Vec<String>,
-    pub outputs: Vec<String>,
-}
-
-pub enum Command {
-    ListDevices(Sender<DeviceLists>),
-    StartLocal { device: String, latency_ms: u32, reply: Sender<Result<String, String>> },
-    StartInjection { mic: String, cable: String, latency_ms: u32, sounds: Arc<Mixer>, reply: Sender<Result<InjectionInfo, String>> },
-    StopInjection(Sender<()>),
-}
 
 // Les flux ne sont jamais lus : les garder en vie suffit à faire jouer le son, et les remplacer
 // (ou les mettre à `None`) les ferme.
@@ -74,14 +57,21 @@ pub fn run(rx: Receiver<Command>, local: Arc<Mixer>) {
                 injection = None;
                 let _ = reply.send(());
             }
+            Command::Shutdown(reply) => {
+                drop(injection.take());
+                drop(local_stream.take());
+                let _ = reply.send(());
+                return;
+            }
         }
     }
 }
 
 fn list_devices(host: &Host) -> DeviceLists {
+    let infos = |names: Vec<String>| names.into_iter().map(DeviceInfo::same).collect();
     DeviceLists {
-        inputs: host.input_devices().map(|it| it.filter_map(|d| d.name().ok()).collect()).unwrap_or_default(),
-        outputs: host.output_devices().map(|it| it.filter_map(|d| d.name().ok()).collect()).unwrap_or_default(),
+        inputs: infos(host.input_devices().map(|it| it.filter_map(|d| d.name().ok()).collect()).unwrap_or_default()),
+        outputs: infos(host.output_devices().map(|it| it.filter_map(|d| d.name().ok()).collect()).unwrap_or_default()),
     }
 }
 
@@ -181,9 +171,11 @@ fn start_injection(
         Box::new(InjectionSource { mic: q.clone(), sounds: sounds.clone(), scratch: Vec::new() })
     })?;
 
+    // Avec VB-CABLE, le son envoyé dans « CABLE Input » ressort comme micro « CABLE Output ».
+    let cable_name = cable_dev.name().unwrap_or_default();
     let info = InjectionInfo {
         mic_name: mic_dev.name().unwrap_or_default(),
-        cable_name: cable_dev.name().unwrap_or_default(),
+        virtual_mic: cable_name.replacen("Input", "Output", 1),
         // Tampon de capture + tampon de rendu + période du moteur partagé Windows (~10 ms).
         estimated_latency_ms: latency_ms * 2 + 10,
     };

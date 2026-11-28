@@ -1,0 +1,45 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tests
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soundboard-windows
+          path: target/release/soundboard.exe
+
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Outils de compilation
+        run: pacman -Syu --noconfirm --needed base-devel git sudo
+      - uses: actions/checkout@v4
+      - name: makepkg (PKGBUILD)
+        run: |
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          install -d -o builder /home/builder/pkg
+          install -o builder packaging/arch/PKGBUILD /home/builder/pkg/
+          cd /home/builder/pkg
+          sudo -u builder makepkg --syncdeps --noconfirm
+          sudo -u builder makepkg --printsrcinfo > /dev/null
+          ls -l *.pkg.tar.zst
+      - name: Contenu du paquet
+        run: pacman -Qlp /home/builder/pkg/*.pkg.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soundboard-arch
+          path: /home/builder/pkg/*.pkg.tar.zst
