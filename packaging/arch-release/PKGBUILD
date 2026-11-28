@@ -38,8 +38,10 @@ optdepends=(
 )
 makedepends=('cargo')
 conflicts=('soundboard-rs-git')
-# Pas de paquet soundboard-rs-debug à côté du paquet publié.
-options=('!debug')
+# !debug : pas de paquet soundboard-rs-debug à côté du paquet publié.
+# !lto : avec -flto, le code C de ring (TLS) est compilé en bitcode GCC, illisible pour
+# l'éditeur de liens de Rust (symboles ring_core_* introuvables).
+options=('!debug' '!lto')
 # GitHub retire le « v » du tag dans le nom du dossier de l'archive.
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')

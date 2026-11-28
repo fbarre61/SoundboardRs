@@ -38,6 +38,9 @@ optdepends=(
 makedepends=('cargo' 'git')
 provides=('soundboard-rs')
 conflicts=('soundboard-rs')
+# Avec -flto, le code C de ring (TLS) est compilé en bitcode GCC, illisible pour l'éditeur
+# de liens de Rust (symboles ring_core_* introuvables).
+options=('!lto')
 # Racine du dépôt : deux niveaux au-dessus de packaging/arch.
 source=("$pkgname::git+file://${startdir%/packaging/arch}")
 sha256sums=('SKIP')
