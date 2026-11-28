@@ -1,0 +1,457 @@
+//! Fenêtres modales : saisie, choix, volume, confirmation, capture de raccourci et paramètres.
+
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align2, Key, RichText, Ui};
+
+use super::{SoundboardApp, first_line, injection_status};
+use crate::audio::DeviceLists;
+use crate::hotkeys::{self, keys};
+use crate::model::{PlayMode, Sound};
+
+const NO_FOLDER: &str = "(Sans dossier)";
+const NEW_FOLDER: &str = "+ Nouveau dossier...";
+const DEFAULT_OUTPUT: &str = "(Sortie Windows par défaut)";
+
+pub enum Dialog {
+    Message { title: String, text: String },
+    Rename { id: String, text: String },
+    NewFolder { name: String },
+    MoveFolder { id: String, name: String, folders: Vec<String>, choice: String, new_name: String },
+    Mode { id: String, name: String, choice: Option<PlayMode> },
+    Volume { id: String, name: String, value: u32 },
+    ConfirmDelete { id: String, name: String },
+    Hotkey { id: String, name: String, rx: Option<Receiver<(u32, u32)>>, captured: Option<(u32, u32, Instant)> },
+    Settings(Box<SettingsDraft>),
+}
+
+pub struct SettingsDraft {
+    devices: DeviceLists,
+    mic: String,
+    cable: String,
+    /// Vide = sortie Windows par défaut.
+    output: String,
+    inject: bool,
+    stop_key: u32,
+    stop_mods: u32,
+    capture: Option<Receiver<(u32, u32)>>,
+    injection_pct: f32,
+    local_pct: f32,
+    latency: u32,
+    dark: bool,
+    gain_on_open: f32,
+    local_on_open: f32,
+}
+
+/// Premier nom de la liste qui contient `saved` (insensible à la casse), sinon vide.
+fn match_device(options: &[String], saved: &str) -> String {
+    let s = saved.trim().to_lowercase();
+    if s.is_empty() {
+        return String::new();
+    }
+    options.iter().find(|o| o.to_lowercase().contains(&s)).cloned().unwrap_or_default()
+}
+
+fn modal(ctx: &egui::Context, title: &str, add: impl FnOnce(&mut Ui)) {
+    egui::Window::new(title)
+        .id(egui::Id::new("modal"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, add);
+}
+
+/// Boutons OK / Annuler, avec Entrée et Échap.
+fn ok_cancel(ui: &mut Ui) -> (bool, bool) {
+    ui.add_space(12.0);
+    let (mut ok, mut cancel) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+    ui.horizontal(|ui| {
+        ok |= ui.add(egui::Button::new("OK").min_size(egui::vec2(80.0, 0.0))).clicked();
+        cancel |= ui.add(egui::Button::new("Annuler").min_size(egui::vec2(80.0, 0.0))).clicked();
+    });
+    (ok, cancel)
+}
+
+fn text_field(ui: &mut Ui, text: &mut String, first: bool) {
+    let r = ui.add(egui::TextEdit::singleline(text).desired_width(280.0));
+    if first {
+        r.request_focus();
+    }
+}
+
+fn device_combo(ui: &mut Ui, id: &str, value: &mut String, options: &[String], default_label: Option<&str>) {
+    let shown = if value.is_empty() { default_label.unwrap_or("(aucun)").to_string() } else { value.clone() };
+    egui::ComboBox::from_id_salt(id).width(320.0).selected_text(shown).show_ui(ui, |ui| {
+        if let Some(d) = default_label {
+            ui.selectable_value(value, String::new(), d);
+        }
+        for o in options {
+            ui.selectable_value(value, o.clone(), o);
+        }
+    });
+}
+
+impl SoundboardApp {
+    pub(super) fn open_hotkey_dialog(&mut self, sound: &Sound) {
+        let rx = hotkeys::begin_capture();
+        self.open_dialog(Dialog::Hotkey { id: sound.id.clone(), name: sound.name.clone(), rx, captured: None });
+    }
+
+    pub(super) fn open_move_dialog(&mut self, sound: &Sound) {
+        let choice = if sound.category.trim().is_empty() { NO_FOLDER.to_string() } else { sound.category.trim().to_string() };
+        self.open_dialog(Dialog::MoveFolder {
+            id: sound.id.clone(),
+            name: sound.name.clone(),
+            folders: self.library.folder_names(),
+            choice,
+            new_name: String::new(),
+        });
+    }
+
+    pub(super) fn open_settings(&mut self) {
+        let s = &self.settings;
+        let devices = self.engine.list_devices();
+        let draft = SettingsDraft {
+            mic: match_device(&devices.inputs, &s.mic_device_name),
+            cable: match_device(&devices.outputs, &s.virtual_cable_name),
+            output: match_device(&devices.outputs, &s.output_device_name),
+            devices,
+            inject: self.injection.is_some(),
+            stop_key: s.stop_all_key_code,
+            stop_mods: s.stop_all_modifiers,
+            capture: None,
+            injection_pct: (s.injection_sound_gain * 100.0).round(),
+            local_pct: (s.master_volume * 100.0).round(),
+            latency: s.latency_ms.clamp(5, 100),
+            dark: s.dark_theme,
+            gain_on_open: s.injection_sound_gain,
+            local_on_open: s.master_volume,
+        };
+        self.open_dialog(Dialog::Settings(Box::new(draft)));
+    }
+
+    pub(super) fn show_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.dialog.take() else { return };
+        let first = std::mem::take(&mut self.dialog_first_frame);
+        let keep = self.render(ctx, &mut dialog, first);
+        // Une action peut avoir ouvert une autre fenêtre (ex. message après les paramètres).
+        if keep && self.dialog.is_none() {
+            self.dialog = Some(dialog);
+        }
+    }
+
+    /// Affiche la fenêtre ; retourne false quand elle doit se fermer.
+    fn render(&mut self, ctx: &egui::Context, dialog: &mut Dialog, first: bool) -> bool {
+        let mut close = false;
+        match dialog {
+            Dialog::Message { title, text } => modal(ctx, title, |ui| {
+                ui.label(text.as_str());
+                ui.add_space(12.0);
+                let enter = ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape));
+                close = ui.add(egui::Button::new("OK").min_size(egui::vec2(80.0, 0.0))).clicked() || enter;
+            }),
+
+            Dialog::Rename { id, text } => modal(ctx, "Renommer", |ui| {
+                ui.label("Nouveau nom :");
+                text_field(ui, text, first);
+                let (ok, cancel) = ok_cancel(ui);
+                if ok && !text.trim().is_empty() {
+                    if let Some(s) = self.library.get_mut(id) {
+                        s.name = text.trim().to_string();
+                    }
+                    self.persist();
+                }
+                close = ok || cancel;
+            }),
+
+            Dialog::NewFolder { name } => modal(ctx, "Nouveau dossier", |ui| {
+                ui.label("Nom du dossier :");
+                text_field(ui, name, first);
+                let (ok, cancel) = ok_cancel(ui);
+                if ok && !name.trim().is_empty() {
+                    let folder = name.trim().to_string();
+                    let files = Self::pick_files(&format!("Ajouter des sons dans \"{folder}\""));
+                    self.add_sounds(files, &folder);
+                }
+                close = ok || cancel;
+            }),
+
+            Dialog::MoveFolder { id, name, folders, choice, new_name } => {
+                modal(ctx, "Déplacer vers un dossier", |ui| {
+                    ui.label(format!("Déplacer \"{name}\" vers :"));
+                    egui::ComboBox::from_id_salt("move_folder").width(280.0).selected_text(choice.as_str()).show_ui(ui, |ui| {
+                        ui.selectable_value(choice, NO_FOLDER.to_string(), NO_FOLDER);
+                        for f in folders.iter() {
+                            ui.selectable_value(choice, f.clone(), f);
+                        }
+                        ui.selectable_value(choice, NEW_FOLDER.to_string(), NEW_FOLDER);
+                    });
+                    if choice == NEW_FOLDER {
+                        ui.label("Nom du nouveau dossier :");
+                        text_field(ui, new_name, false);
+                    }
+                    let (ok, cancel) = ok_cancel(ui);
+                    if ok {
+                        let category = match choice.as_str() {
+                            NO_FOLDER => Some(String::new()),
+                            NEW_FOLDER => Some(new_name.trim().to_string()).filter(|n| !n.is_empty()),
+                            other => Some(other.to_string()),
+                        };
+                        if let (Some(category), Some(s)) = (category, self.library.get_mut(id)) {
+                            s.category = category;
+                            self.persist();
+                        }
+                    }
+                    close = ok || cancel;
+                })
+            }
+
+            Dialog::Mode { id, name, choice } => modal(ctx, "Mode de lecture", |ui| {
+                ui.label(format!("Mode de lecture pour \"{name}\" :"));
+                let global = format!("Global ({})", self.settings.global_play_mode.label());
+                ui.radio_value(choice, None, global);
+                for m in PlayMode::ALL {
+                    ui.radio_value(choice, Some(m), m.label());
+                }
+                let (ok, cancel) = ok_cancel(ui);
+                if ok {
+                    if let Some(s) = self.library.get_mut(id) {
+                        s.play_mode = *choice;
+                    }
+                    self.persist();
+                }
+                close = ok || cancel;
+            }),
+
+            Dialog::Volume { id, name, value } => modal(ctx, &format!("Volume de {name}"), |ui| {
+                ui.label("Volume du son :");
+                ui.add(egui::Slider::new(value, 0..=100).step_by(10.0).suffix("%"));
+                let (ok, cancel) = ok_cancel(ui);
+                if ok {
+                    if let Some(s) = self.library.get_mut(id) {
+                        s.volume = *value as f32 / 100.0;
+                    }
+                    self.persist();
+                }
+                close = ok || cancel;
+            }),
+
+            Dialog::ConfirmDelete { id, name } => modal(ctx, "Confirmer la suppression", |ui| {
+                ui.label(format!("Supprimer \"{name}\" ?"));
+                ui.add_space(12.0);
+                let esc = ui.input(|i| i.key_pressed(Key::Escape));
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new("Oui").min_size(egui::vec2(80.0, 0.0))).clicked() {
+                        self.engine.unload(id);
+                        self.library.remove(id);
+                        self.persist();
+                        close = true;
+                    }
+                    close |= ui.add(egui::Button::new("Non").min_size(egui::vec2(80.0, 0.0))).clicked() || esc;
+                });
+            }),
+
+            Dialog::Hotkey { id, name, rx, captured } => {
+                if let Some(key) = rx.as_ref().and_then(|r| r.try_recv().ok()) {
+                    *captured = Some((key.0, key.1, Instant::now()));
+                }
+                modal(ctx, &format!("Assigner raccourci — {name}"), |ui| {
+                    ui.set_min_width(300.0);
+                    ui.vertical_centered(|ui| {
+                        if rx.is_none() {
+                            ui.label("Raccourcis globaux indisponibles (hook clavier non installé).");
+                        } else {
+                            ui.label("Appuyez sur la touche à assigner...");
+                        }
+                        ui.add_space(10.0);
+                        let label = captured.map_or(" ".to_string(), |(vk, m, _)| keys::build_label(vk, m));
+                        ui.label(RichText::new(label).size(18.0).strong().color(egui::Color32::from_rgb(30, 144, 255)));
+                        ui.add_space(10.0);
+                        if ui.add(egui::Button::new("Annuler").min_size(egui::vec2(80.0, 0.0))).clicked() {
+                            hotkeys::cancel_capture();
+                            close = true;
+                        }
+                    });
+                });
+                // Courte pause visuelle puis application.
+                if let Some((vk, mods, at)) = *captured {
+                    if at.elapsed() >= Duration::from_millis(400) {
+                        self.set_hotkey(id, Some((vk, mods)));
+                        close = true;
+                    } else {
+                        ctx.request_repaint_after(Duration::from_millis(50));
+                    }
+                }
+            }
+
+            Dialog::Settings(draft) => modal(ctx, "Paramètres audio", |ui| {
+                close = self.settings_ui(ui, draft);
+            }),
+        }
+        !close
+    }
+
+    /// Retourne true quand la fenêtre doit se fermer.
+    fn settings_ui(&mut self, ui: &mut Ui, d: &mut SettingsDraft) -> bool {
+        if let Some(key) = d.capture.as_ref().and_then(|r| r.try_recv().ok()) {
+            (d.stop_key, d.stop_mods) = key;
+            d.capture = None;
+        }
+
+        egui::Grid::new("settings_grid").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
+            ui.label("Microphone réel :");
+            device_combo(ui, "mic", &mut d.mic, &d.devices.inputs, None);
+            ui.end_row();
+
+            ui.label("Câble virtuel (sortie) :");
+            device_combo(ui, "cable", &mut d.cable, &d.devices.outputs, None);
+            ui.end_row();
+
+            ui.label("Sortie casque :");
+            device_combo(ui, "output", &mut d.output, &d.devices.outputs, Some(DEFAULT_OUTPUT));
+            ui.end_row();
+
+            ui.label("Injection Discord :");
+            ui.vertical(|ui| {
+                ui.checkbox(&mut d.inject, "Activer l'injection micro");
+                ui.label(
+                    RichText::new("Installez VB-CABLE, puis sélectionnez « CABLE Input » comme câble virtuel.").weak().small(),
+                );
+            });
+            ui.end_row();
+
+            ui.label("Raccourci Stop All :");
+            ui.horizontal(|ui| {
+                let label = if d.capture.is_some() {
+                    "Appuyez sur une touche...".to_string()
+                } else if d.stop_key == 0 {
+                    "Aucun".to_string()
+                } else {
+                    keys::build_label(d.stop_key, d.stop_mods)
+                };
+                ui.add_sized([150.0, 20.0], egui::Label::new(RichText::new(label).strong().color(egui::Color32::from_rgb(30, 144, 255))));
+                if ui.add_enabled(self.hotkeys_ok, egui::Button::new("Capturer")).clicked() {
+                    d.capture = hotkeys::begin_capture();
+                }
+                if ui.button("Effacer").clicked() {
+                    hotkeys::cancel_capture();
+                    d.capture = None;
+                    (d.stop_key, d.stop_mods) = (0, 0);
+                }
+            });
+            ui.end_row();
+
+            ui.label("Volume sons (sortie micro) :");
+            if ui.add(egui::Slider::new(&mut d.injection_pct, 0.0..=200.0).step_by(1.0).suffix("%")).changed() {
+                self.engine.set_injection_gain(d.injection_pct / 100.0);
+            }
+            ui.end_row();
+
+            ui.label("Volume sons (sortie casque) :");
+            if ui.add(egui::Slider::new(&mut d.local_pct, 0.0..=100.0).step_by(1.0).suffix("%")).changed() {
+                self.engine.set_master_volume(d.local_pct / 100.0);
+            }
+            ui.end_row();
+
+            ui.label("Tampon audio (latence) :");
+            ui.vertical(|ui| {
+                ui.add(egui::Slider::new(&mut d.latency, 5..=100).step_by(5.0).suffix(" ms"));
+                ui.label(
+                    RichText::new("Plus petit = voix plus réactive, mais risque de craquements.\nSi le son grésille, augmentez la valeur.")
+                        .weak()
+                        .small(),
+                );
+            });
+            ui.end_row();
+        });
+
+        ui.add_space(8.0);
+        ui.checkbox(&mut d.dark, "Thème sombre");
+
+        let esc = d.capture.is_none() && ui.input(|i| i.key_pressed(Key::Escape));
+        ui.add_space(12.0);
+        let (mut ok, mut cancel) = (false, esc);
+        ui.horizontal(|ui| {
+            ok = ui.add(egui::Button::new("OK").min_size(egui::vec2(80.0, 0.0))).clicked();
+            cancel |= ui.add(egui::Button::new("Annuler").min_size(egui::vec2(80.0, 0.0))).clicked();
+        });
+
+        if cancel {
+            // Annule l'aperçu en direct.
+            hotkeys::cancel_capture();
+            self.engine.set_injection_gain(d.gain_on_open);
+            self.engine.set_master_volume(d.local_on_open);
+            return true;
+        }
+        if ok {
+            hotkeys::cancel_capture();
+            self.apply_settings(d);
+            return true;
+        }
+        false
+    }
+
+    fn apply_settings(&mut self, d: &SettingsDraft) {
+        let output_changed = d.output != self.settings.output_device_name || d.latency != self.settings.latency_ms;
+        let s = &mut self.settings;
+        s.injection_sound_gain = d.injection_pct / 100.0;
+        s.master_volume = d.local_pct / 100.0;
+        s.mic_device_name = d.mic.clone();
+        s.virtual_cable_name = d.cable.clone();
+        s.output_device_name = d.output.clone();
+        s.latency_ms = d.latency;
+        s.stop_all_key_code = d.stop_key;
+        s.stop_all_modifiers = d.stop_mods;
+        s.dark_theme = d.dark;
+        s.mixing_engine_enabled = d.inject;
+
+        self.engine.set_master_volume(self.settings.master_volume);
+        if output_changed {
+            if let Err(e) = self.engine.start_local_output(&self.settings.output_device_name, self.settings.latency_ms) {
+                self.message("Sortie audio", format!("Sortie casque indisponible :\n{e}"));
+            }
+        }
+
+        // Relance toujours l'injection pour appliquer micro / câble / tampon.
+        self.engine.stop_injection();
+        self.injection = None;
+        let s = &self.settings;
+        if s.mixing_engine_enabled && !s.mic_device_name.is_empty() && !s.virtual_cable_name.is_empty() {
+            match self.engine.start_injection(&s.mic_device_name, &s.virtual_cable_name, s.latency_ms, s.injection_sound_gain) {
+                Ok(info) => {
+                    self.message(
+                        "Injection démarrée",
+                        format!(
+                            "Injection active !\nDans Discord/TeamSpeak, sélectionnez la sortie du câble\n(ex. « CABLE Output ») comme microphone.\n\nLatence estimée micro → câble : ≈ {} ms",
+                            info.estimated_latency_ms
+                        ),
+                    );
+                    self.injection = Some(info);
+                }
+                Err(e) => {
+                    self.settings.mixing_engine_enabled = false;
+                    self.message("Impossible de démarrer l'injection", format!("Erreur : {}", first_line(&e)));
+                }
+            }
+        }
+        self.status = match &self.injection {
+            Some(info) => injection_status(info),
+            None => "Injection micro désactivée".into(),
+        };
+        self.persist();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_device;
+
+    #[test]
+    fn device_matching_is_partial_and_case_insensitive() {
+        let devices = vec!["Haut-parleurs (Realtek)".to_string(), "CABLE Input (VB-Audio Virtual Cable)".to_string()];
+        assert_eq!(match_device(&devices, "cable input"), devices[1]);
+        assert_eq!(match_device(&devices, ""), "");
+        assert_eq!(match_device(&devices, "Inconnu"), "");
+    }
+}
