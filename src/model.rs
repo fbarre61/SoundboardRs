@@ -131,8 +131,12 @@ impl Sound {
     }
 }
 
+/// Nom du fichier sans extension. Accepte `/` et `\` comme séparateurs sur tous les systèmes :
+/// une configuration écrite sous Windows reste lisible sous Linux.
 pub fn file_stem(path: &Path) -> String {
-    path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    let full = path.to_string_lossy();
+    let name = full.rsplit(['/', '\\']).next().unwrap_or_default();
+    Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// Liste ordonnée des sons.
@@ -248,6 +252,13 @@ mod tests {
         let s = Sound::new("C:/sons/Air horn.mp3");
         assert_eq!(s.name, "Air horn");
         assert!(!s.has_hotkey());
+    }
+
+    #[test]
+    fn file_stem_accepts_both_separators() {
+        assert_eq!(file_stem(Path::new(r"C:\sons\klaxon.wav")), "klaxon");
+        assert_eq!(file_stem(Path::new("/home/moi/sons/rire.mp3")), "rire");
+        assert_eq!(file_stem(Path::new("son.v2.ogg")), "son.v2");
     }
 
     #[test]
