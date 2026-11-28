@@ -28,6 +28,37 @@ impl PlayMode {
     }
 }
 
+/// Ce que reçoit le micro virtuel (Discord) quand l'injection est active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MicContent {
+    #[default]
+    SoundsAndVoice,
+    VoiceOnly,
+    SoundsOnly,
+    Nothing,
+}
+
+impl MicContent {
+    pub const ALL: [MicContent; 4] = [MicContent::SoundsAndVoice, MicContent::VoiceOnly, MicContent::SoundsOnly, MicContent::Nothing];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MicContent::SoundsAndVoice => "Sons + voix",
+            MicContent::VoiceOnly => "Voix seulement",
+            MicContent::SoundsOnly => "Sons seulement",
+            MicContent::Nothing => "Rien",
+        }
+    }
+
+    pub fn voice(self) -> bool {
+        matches!(self, MicContent::SoundsAndVoice | MicContent::VoiceOnly)
+    }
+
+    pub fn sounds(self) -> bool {
+        matches!(self, MicContent::SoundsAndVoice | MicContent::SoundsOnly)
+    }
+}
+
 /// Paramètres de l'application. Les noms de champs JSON sont ceux de la version C#
 /// (PascalCase) pour pouvoir importer sa configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -52,6 +83,8 @@ pub struct AppSettings {
     pub injection_sound_gain: f32,
     /// Taille des tampons audio en millisecondes (5 – 200).
     pub latency_ms: u32,
+    /// Contenu du micro virtuel : sons et / ou voix.
+    pub mic_content: MicContent,
 }
 
 impl Default for AppSettings {
@@ -70,6 +103,7 @@ impl Default for AppSettings {
             stop_all_modifiers: 0,
             injection_sound_gain: 0.7,
             latency_ms: 20,
+            mic_content: MicContent::SoundsAndVoice,
         }
     }
 }
@@ -288,6 +322,13 @@ mod tests {
         assert_eq!(g[0], ("X".to_string(), vec!["a".to_string(), "c".to_string()]));
         assert_eq!(g[1].0, "");
         assert_eq!(l.folder_names(), ["X", "Y"]);
+    }
+
+    #[test]
+    fn mic_content_flags() {
+        let flags: Vec<_> = MicContent::ALL.iter().map(|c| (c.voice(), c.sounds())).collect();
+        assert_eq!(flags, [(true, true), (true, false), (false, true), (false, false)]);
+        assert_eq!(AppSettings::default().mic_content, MicContent::SoundsAndVoice);
     }
 
     #[test]

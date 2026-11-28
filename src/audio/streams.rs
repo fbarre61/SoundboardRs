@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -45,14 +46,16 @@ pub fn run(rx: Receiver<Command>, local: Arc<Mixer>) {
                     });
                 let _ = reply.send(result);
             }
-            Command::StartInjection { mic, cable, latency_ms, sounds, reply } => {
+            Command::StartInjection { mic, cable, latency_ms, sounds, voice, reply } => {
                 injection = None;
-                let result = start_injection(&host, &mic, &cable, latency_ms, sounds).map(|(streams, info)| {
+                let result = start_injection(&host, &mic, &cable, latency_ms, sounds, voice).map(|(streams, info)| {
                     injection = Some(streams);
                     info
                 });
                 let _ = reply.send(result);
             }
+            // Lu directement par InjectionSource.
+            Command::SetVoice(_) => {}
             Command::StopInjection(reply) => {
                 injection = None;
                 let _ = reply.send(());
@@ -128,16 +131,19 @@ impl MicQueue {
     }
 }
 
-/// Voix du micro + sons de la soundboard, écrêtés à [-1, 1].
+/// Voix du micro (si `voice`) + sons de la soundboard, écrêtés à [-1, 1].
 struct InjectionSource {
     mic: Arc<MicQueue>,
     sounds: Arc<Mixer>,
+    voice: Arc<AtomicBool>,
     scratch: Vec<f32>,
 }
 
 impl MonoSource for InjectionSource {
     fn fill(&mut self, out: &mut [f32]) {
+        // Le micro est toujours lu (sinon sa file prendrait du retard), mais jeté si la voix est coupée.
         let n = self.mic.read(out);
+        let n = if self.voice.load(Ordering::Relaxed) { n } else { 0 };
         out[n..].fill(0.0);
         if self.sounds.has_voices() {
             self.scratch.resize(out.len(), 0.0);
@@ -158,6 +164,7 @@ fn start_injection(
     cable: &str,
     latency_ms: u32,
     sounds: Arc<Mixer>,
+    voice: Arc<AtomicBool>,
 ) -> Result<((Stream, Stream), InjectionInfo), String> {
     let mic_dev = find_input(host, mic).ok_or_else(|| format!("Micro introuvable : {mic}"))?;
     let cable_dev = find_output(host, cable).ok_or_else(|| format!("Câble virtuel introuvable : {cable}"))?;
@@ -168,7 +175,7 @@ fn start_injection(
     let input = open_input(&mic_dev, latency_ms, queue.clone())?;
     let q = queue.clone();
     let output = open_output(&cable_dev, latency_ms, &move || {
-        Box::new(InjectionSource { mic: q.clone(), sounds: sounds.clone(), scratch: Vec::new() })
+        Box::new(InjectionSource { mic: q.clone(), sounds: sounds.clone(), voice: voice.clone(), scratch: Vec::new() })
     })?;
 
     // Avec VB-CABLE, le son envoyé dans « CABLE Input » ressort comme micro « CABLE Output ».

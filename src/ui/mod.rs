@@ -15,7 +15,7 @@ use eframe::egui::text::LayoutJob;
 use crate::audio::{self, AudioEngine, InjectionInfo, RATE, decoder};
 use crate::config::{self, Loaded};
 use crate::hotkeys::{self, SoundBinding};
-use crate::model::{AppSettings, PlayMode, Sound, SoundLibrary};
+use crate::model::{AppSettings, MicContent, PlayMode, Sound, SoundLibrary};
 use dialogs::Dialog;
 
 const BUTTON_SIZE: Vec2 = vec2(140.0, 100.0);
@@ -71,6 +71,7 @@ impl SoundboardApp {
     ) -> Self {
         let mut settings = loaded.settings;
         engine.set_master_volume(settings.master_volume);
+        engine.set_mic_content(settings.mic_content);
         let local = engine.start_local_output(&settings.output_device_name, settings.latency_ms);
 
         let (load_tx, load_rx) = spawn_loaders(engine.clone(), cc.egui_ctx.clone());
@@ -417,6 +418,23 @@ impl SoundboardApp {
             });
             if mode != self.settings.global_play_mode {
                 self.settings.global_play_mode = mode;
+                self.persist();
+            }
+            ui.label("Micro :");
+            let mut content = self.settings.mic_content;
+            let combo = egui::ComboBox::from_id_salt("mic_content").width(120.0).selected_text(content.label()).show_ui(ui, |ui| {
+                for c in MicContent::ALL {
+                    ui.selectable_value(&mut content, c, c.label());
+                }
+            });
+            combo.response.on_hover_text(if self.injection.is_some() {
+                "Ce que reçoit le micro virtuel (Discord)"
+            } else {
+                "Ce que reçoit le micro virtuel (Discord) — l'injection micro est désactivée dans les paramètres"
+            });
+            if content != self.settings.mic_content {
+                self.settings.mic_content = content;
+                self.engine.set_mic_content(content);
                 self.persist();
             }
             if ui.button("⚙ Paramètres").clicked() {

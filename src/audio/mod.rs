@@ -14,11 +14,12 @@ mod streams;
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use mixer::Mixer;
 
-use crate::model::PlayMode;
+use crate::model::{MicContent, PlayMode};
 
 /// Format interne unique : float 32 bits, mono, 48 kHz.
 pub const RATE: u32 = 48_000;
@@ -59,7 +60,18 @@ pub struct DeviceLists {
 pub enum Command {
     ListDevices(Sender<DeviceLists>),
     StartLocal { device: String, latency_ms: u32, reply: Sender<Result<String, String>> },
-    StartInjection { mic: String, cable: String, latency_ms: u32, sounds: Arc<Mixer>, reply: Sender<Result<InjectionInfo, String>> },
+    StartInjection {
+        mic: String,
+        cable: String,
+        latency_ms: u32,
+        sounds: Arc<Mixer>,
+        /// Voix du micro réel transmise au micro virtuel (modifiable à chaud).
+        voice: Arc<AtomicBool>,
+        reply: Sender<Result<InjectionInfo, String>>,
+    },
+    /// La voix a été activée ou coupée (Linux : recharge la boucle micro ; Windows : rien à faire).
+    #[cfg_attr(windows, allow(dead_code))]
+    SetVoice(bool),
     StopInjection(Sender<()>),
     /// Ferme tous les flux (et, sous Linux, retire le micro virtuel).
     Shutdown(Sender<()>),
@@ -86,6 +98,7 @@ mod unsupported {
                 Command::StartLocal { reply, .. } => drop(reply.send(Err(MSG.into()))),
                 Command::StartInjection { reply, .. } => drop(reply.send(Err(MSG.into()))),
                 Command::StopInjection(r) | Command::Shutdown(r) => drop(r.send(())),
+                Command::SetVoice(_) => {}
             }
         }
     }
@@ -96,6 +109,9 @@ pub struct AudioEngine {
     local: Arc<Mixer>,
     injection: RwLock<Option<Arc<Mixer>>>,
     cmd: Sender<Command>,
+    /// Contenu du micro virtuel.
+    voice: Arc<AtomicBool>,
+    inject_sounds: AtomicBool,
 }
 
 impl AudioEngine {
@@ -107,7 +123,14 @@ impl AudioEngine {
             .name("audio".into())
             .spawn(move || run_backend(rx, mixer))
             .expect("création du thread audio");
-        Arc::new(Self { pcm: RwLock::default(), local, injection: RwLock::default(), cmd: tx })
+        Arc::new(Self {
+            pcm: RwLock::default(),
+            local,
+            injection: RwLock::default(),
+            cmd: tx,
+            voice: Arc::new(AtomicBool::new(true)),
+            inject_sounds: AtomicBool::new(true),
+        })
     }
 
     fn injection_mixer(&self) -> Option<Arc<Mixer>> {
@@ -140,6 +163,7 @@ impl AudioEngine {
             cable: cable.into(),
             latency_ms,
             sounds: sounds.clone(),
+            voice: self.voice.clone(),
             reply: tx,
         });
         let info = rx.recv().map_err(|_| "thread audio arrêté".to_string())??;
@@ -172,6 +196,19 @@ impl AudioEngine {
     /// Volume du casque (0 – 1), appliqué immédiatement aux sons en cours.
     pub fn set_master_volume(&self, volume: f32) {
         self.local.set_master_gain(volume.clamp(0.0, 1.0));
+    }
+
+    /// Choisit ce que reçoit le micro virtuel ; s'applique immédiatement, injection active ou non.
+    pub fn set_mic_content(&self, content: MicContent) {
+        self.inject_sounds.store(content.sounds(), Ordering::Relaxed);
+        if !content.sounds()
+            && let Some(m) = self.injection_mixer()
+        {
+            m.clear();
+        }
+        if self.voice.swap(content.voice(), Ordering::Relaxed) != content.voice() {
+            let _ = self.cmd.send(Command::SetVoice(content.voice()));
+        }
     }
 
     // ── Chargement ──────────────────────────────────────────────────────────
@@ -254,7 +291,7 @@ impl AudioEngine {
     }
 
     fn add_voice(&self, id: &str, data: Arc<[f32]>, volume: f32) {
-        if let Some(m) = self.injection_mixer() {
+        if let Some(m) = self.injection_mixer().filter(|_| self.inject_sounds.load(Ordering::Relaxed)) {
             m.add(id, data.clone(), volume);
         }
         self.local.add(id, data, volume);

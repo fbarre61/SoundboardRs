@@ -52,9 +52,10 @@ pub fn run(rx: Receiver<Command>, local: Arc<Mixer>) {
                 });
                 let _ = reply.send(result);
             }
-            Command::StartInjection { mic, cable: _, latency_ms, sounds, reply } => {
+            Command::StartInjection { mic, cable: _, latency_ms, sounds, voice, reply } => {
                 injection = None;
-                let result = VirtualMic::create(&mic, latency_ms).and_then(|vm| {
+                let voice = voice.load(Ordering::Relaxed);
+                let result = VirtualMic::create(&mic, latency_ms, voice).and_then(|vm| {
                     let out = PacatStream::start(MIX_SINK, latency_ms, sounds, "Sons (micro)")?;
                     injection = Some((vm, out));
                     Ok(InjectionInfo {
@@ -65,6 +66,13 @@ pub fn run(rx: Receiver<Command>, local: Arc<Mixer>) {
                     })
                 });
                 let _ = reply.send(result);
+            }
+            Command::SetVoice(on) => {
+                if let Some((vm, _)) = injection.as_mut()
+                    && let Err(e) = vm.set_voice(on)
+                {
+                    applog::write(&format!("Micro virtuel : impossible de {} la voix : {e}", if on { "rétablir" } else { "couper" }));
+                }
             }
             Command::StopInjection(reply) => {
                 injection = None;
@@ -94,6 +102,13 @@ fn pactl(args: &[&str]) -> Result<String, String> {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         Err(format!("pactl {} : {err}", args.first().copied().unwrap_or_default()))
     }
+}
+
+/// Charge un module PipeWire et renvoie son numéro.
+fn load_module(args: &[&str]) -> Result<String, String> {
+    let mut full = vec!["load-module"];
+    full.extend_from_slice(args);
+    Ok(pactl(&full)?.trim().to_string())
 }
 
 /// Liste les sources (`sources`) ou sorties (`sinks`) PipeWire, sans les nôtres ni les moniteurs.
@@ -128,43 +143,57 @@ fn list_devices() -> DeviceLists {
 
 /// Modules PipeWire qui forment le micro virtuel ; retirés quand la valeur est détruite.
 struct VirtualMic {
+    /// Mixeur et micro virtuel, dans l'ordre de chargement.
     modules: Vec<String>,
+    /// Boucle micro réel → mixeur : chargée seulement quand la voix est transmise.
+    loopback: Option<String>,
+    mic: String,
+    latency_ms: u32,
 }
 
 impl VirtualMic {
-    fn create(mic: &str, latency_ms: u32) -> Result<Self, String> {
-        let mut vm = VirtualMic { modules: Vec::new() };
-        vm.load(&[
+    fn create(mic: &str, latency_ms: u32, voice: bool) -> Result<Self, String> {
+        let mut vm = VirtualMic { modules: Vec::new(), loopback: None, mic: mic.to_string(), latency_ms };
+        // En cas d'erreur, `vm` est détruit et les modules déjà chargés sont retirés.
+        vm.modules.push(load_module(&[
             "module-null-sink",
             &format!("sink_name={MIX_SINK}"),
             "sink_properties=device.description=\"Soundboard (mixage)\"",
             "channels=1",
             &format!("rate={RATE}"),
-        ])?;
-        let source = if mic.is_empty() { "@DEFAULT_SOURCE@" } else { mic };
-        vm.load(&[
-            "module-loopback",
-            &format!("source={source}"),
-            &format!("sink={MIX_SINK}"),
-            &format!("latency_msec={latency_ms}"),
-            "source_dont_move=true",
-            "sink_dont_move=true",
-        ])?;
-        vm.load(&[
+        ])?);
+        vm.modules.push(load_module(&[
             "module-remap-source",
             &format!("master={MIX_SINK}.monitor"),
             &format!("source_name={MIC_SOURCE}"),
             &format!("source_properties=device.description=\"{MIC_LABEL}\""),
-        ])?;
+        ])?);
+        vm.set_voice(voice)?;
         Ok(vm)
     }
 
-    /// Charge un module ; `vm` est détruit (et les modules déjà chargés retirés) en cas d'erreur.
-    fn load(&mut self, args: &[&str]) -> Result<(), String> {
-        let mut full = vec!["load-module"];
-        full.extend_from_slice(args);
-        let id = pactl(&full)?.trim().to_string();
-        self.modules.push(id);
+    /// Transmet (ou coupe) la voix du micro réel dans le micro virtuel.
+    fn set_voice(&mut self, on: bool) -> Result<(), String> {
+        match (on, self.loopback.take()) {
+            (true, None) => {
+                let source = if self.mic.is_empty() { "@DEFAULT_SOURCE@" } else { self.mic.as_str() };
+                self.loopback = Some(load_module(&[
+                    "module-loopback",
+                    &format!("source={source}"),
+                    &format!("sink={MIX_SINK}"),
+                    &format!("latency_msec={}", self.latency_ms),
+                    "source_dont_move=true",
+                    "sink_dont_move=true",
+                ])?);
+            }
+            (false, Some(id)) => {
+                if let Err(e) = pactl(&["unload-module", &id]) {
+                    self.loopback = Some(id);
+                    return Err(e);
+                }
+            }
+            (_, current) => self.loopback = current,
+        }
         Ok(())
     }
 
@@ -181,8 +210,8 @@ impl VirtualMic {
 
 impl Drop for VirtualMic {
     fn drop(&mut self) {
-        // Ordre inverse : la source virtuelle d'abord, le mixeur en dernier.
-        for id in self.modules.iter().rev() {
+        // Ordre inverse : la boucle micro, puis la source virtuelle, le mixeur en dernier.
+        for id in self.loopback.iter().chain(self.modules.iter().rev()) {
             if let Err(e) = pactl(&["unload-module", id]) {
                 applog::write(&format!("Impossible de retirer le module {id} : {e}"));
             }
