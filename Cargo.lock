@@ -3280,6 +3280,7 @@ dependencies = [
  "uuid",
  "windows-sys 0.59.0",
  "winit",
+ "xkbcommon-dl",
 ]
 
 [[package]]

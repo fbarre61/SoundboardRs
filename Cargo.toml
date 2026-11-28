@@ -18,6 +18,8 @@ ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 futures-util = "0.3"
 libc = "0.2"
+# Traduction des touches physiques selon la disposition (AZERTY…) ; déjà utilisée par winit.
+xkbcommon-dl = "0.4"
 # Même version que celle utilisée par eframe : choix du backend X11 / Wayland.
 winit = { version = "0.30", default-features = false }
 

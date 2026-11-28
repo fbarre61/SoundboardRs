@@ -85,6 +85,8 @@ pub struct AppSettings {
     pub latency_ms: u32,
     /// Contenu du micro virtuel : sons et / ou voix.
     pub mic_content: MicContent,
+    /// Dossiers repliés dans la liste.
+    pub collapsed_folders: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -104,6 +106,7 @@ impl Default for AppSettings {
             injection_sound_gain: 0.7,
             latency_ms: 20,
             mic_content: MicContent::SoundsAndVoice,
+            collapsed_folders: Vec::new(),
         }
     }
 }
@@ -137,6 +140,29 @@ pub struct Sound {
     pub duration_ms: u64,
     /// `None` = utilise le mode global.
     pub play_mode: Option<PlayMode>,
+    /// Mode Bascule : reprend là où le son a été arrêté au lieu de repartir du début.
+    pub resume: bool,
+    /// Début de lecture en ms depuis le début du fichier.
+    pub start_ms: u64,
+    /// Fin de lecture en ms (0 = jusqu'à la fin du fichier).
+    pub end_ms: u64,
+}
+
+/// Tout ce qu'il faut pour déclencher un son.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayOptions {
+    pub volume: f32,
+    pub mode: PlayMode,
+    pub resume: bool,
+    pub start_ms: u64,
+    /// 0 = jusqu'à la fin.
+    pub end_ms: u64,
+}
+
+impl Default for PlayOptions {
+    fn default() -> Self {
+        Self { volume: 1.0, mode: PlayMode::Toggle, resume: false, start_ms: 0, end_ms: 0 }
+    }
 }
 
 impl Sound {
@@ -153,6 +179,9 @@ impl Sound {
             hotkey_modifiers: 0,
             duration_ms: 0,
             play_mode: None,
+            resume: false,
+            start_ms: 0,
+            end_ms: 0,
         }
     }
 
@@ -162,6 +191,21 @@ impl Sound {
 
     pub fn effective_mode(&self, global: PlayMode) -> PlayMode {
         self.play_mode.unwrap_or(global)
+    }
+
+    pub fn play_options(&self, global: PlayMode) -> PlayOptions {
+        PlayOptions {
+            volume: self.volume,
+            mode: self.effective_mode(global),
+            resume: self.resume,
+            start_ms: self.start_ms,
+            end_ms: self.end_ms,
+        }
+    }
+
+    /// Début ou fin modifiés.
+    pub fn is_trimmed(&self) -> bool {
+        self.start_ms > 0 || self.end_ms > 0
     }
 }
 

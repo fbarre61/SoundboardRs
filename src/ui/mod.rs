@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    self, Align, Align2, Color32, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use eframe::egui::text::LayoutJob;
 
@@ -18,13 +18,17 @@ use crate::hotkeys::{self, SoundBinding};
 use crate::model::{AppSettings, MicContent, PlayMode, Sound, SoundLibrary};
 use dialogs::Dialog;
 
-const BUTTON_SIZE: Vec2 = vec2(140.0, 100.0);
+const ROW_HEIGHT: f32 = 30.0;
+const COL_GAP: f32 = 10.0;
+const COL_HOTKEY: f32 = 90.0;
+const COL_VOLUME: f32 = 150.0;
+const COL_MODE: f32 = 100.0;
+const COL_RESUME: f32 = 80.0;
+const COL_TRIM: f32 = 130.0;
 const DRAG_THRESHOLD: f32 = 8.0;
-const COLOR_DEFAULT: Color32 = Color32::from_rgb(50, 52, 60);
-const COLOR_PLAYING: Color32 = Color32::from_rgb(35, 130, 75);
-const COLOR_FLASH: Color32 = Color32::from_rgb(70, 120, 200);
+const COLOR_PLAYING: Color32 = Color32::from_rgba_premultiplied(25, 95, 55, 120);
+const COLOR_FLASH: Color32 = Color32::from_rgba_premultiplied(45, 80, 135, 140);
 const COLOR_DROP: Color32 = Color32::from_rgb(100, 140, 240);
-const COLOR_BORDER: Color32 = Color32::from_rgb(80, 80, 80);
 const COLOR_HOTKEY: Color32 = Color32::from_rgb(160, 160, 200);
 const AUDIO_FILTER: &str = "Fichiers audio (WAV, MP3, OGG, FLAC)";
 const HINT: &str = "Glissez des fichiers WAV/MP3/OGG/FLAC ici, ou cliquez « + Ajouter son »";
@@ -92,6 +96,9 @@ impl SoundboardApp {
         let hotkeys_ok = match hotkeys_result {
             Ok(()) => {
                 hotkeys::attach_window(cc);
+                if let Some(notice) = hotkeys::notice() {
+                    status = notice.to_string();
+                }
                 true
             }
             Err(e) => {
@@ -168,8 +175,7 @@ impl SoundboardApp {
             let binding = SoundBinding {
                 sound_id: s.id.clone(),
                 name: s.name.clone(),
-                volume: s.volume,
-                mode: s.effective_mode(global),
+                opts: s.play_options(global),
             };
             (s.hotkey_key_code, s.hotkey_modifiers, binding)
         });
@@ -361,7 +367,7 @@ impl SoundboardApp {
     /// Sous Linux, aucune lecture globale du clavier : pendant le choix d'un raccourci, la touche
     /// est lue dans la fenêtre.
     fn feed_capture(&mut self, ctx: &egui::Context) {
-        if !hotkeys::CAPTURE_FROM_UI || !hotkeys::is_capturing() {
+        if !hotkeys::capture_from_ui() || !hotkeys::is_capturing() {
             return;
         }
         let pressed = ctx.input(|i| {
@@ -447,78 +453,188 @@ impl SoundboardApp {
         if self.library.all().is_empty() {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| ui.label(RichText::new(HINT).weak()));
+            return;
         }
+        column_headers(ui);
+        let searching = !self.filter.trim().is_empty();
         for (category, ids) in self.library.grouped(&self.filter) {
-            let header = (!category.is_empty()).then(|| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(128, 140, 200, 40))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(128, 140, 200, 60)))
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(format!("🗀  {category}")).strong());
+            let mut area = None;
+            let mut open = true;
+            if !category.is_empty() {
+                // Une recherche affiche toujours les résultats, même dans un dossier replié.
+                open = searching || !self.settings.collapsed_folders.contains(&category);
+                let header = self.folder_header(ui, &category, ids.len(), open, searching);
+                area = Some(header);
+            }
+            if open {
+                ui.add_space(2.0);
+                let rows = ui
+                    .vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for (i, id) in ids.iter().enumerate() {
+                            self.sound_row(ui, id, i);
+                        }
                     })
                     .response
-                    .rect
-            });
-            ui.add_space(4.0);
-            let row = ui
-                .horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    for id in &ids {
-                        self.sound_button(ui, id);
-                    }
-                })
-                .response
-                .rect;
-            let area = header.map_or(row, |h| h.union(row));
-            self.drop_targets.push((area, DropTarget::Folder(category)));
-            ui.add_space(10.0);
+                    .rect;
+                area = Some(area.map_or(rows, |h: Rect| h.union(rows)));
+            }
+            if let Some(area) = area {
+                self.drop_targets.push((area, DropTarget::Folder(category)));
+            }
+            ui.add_space(8.0);
         }
     }
 
-    fn sound_button(&mut self, ui: &mut Ui, id: &str) {
-        let Some(sound) = self.library.get(id) else { return };
-        let name = sound.name.clone();
-        let hotkey = sound.hotkey_label.clone();
-        let duration = sound.duration_ms;
-        let volume = sound.volume;
-        let mode = sound.effective_mode(self.settings.global_play_mode);
+    /// En-tête de dossier : un clic le replie ou le déroule. Retourne sa zone.
+    fn folder_header(&mut self, ui: &mut Ui, category: &str, count: usize, open: bool, searching: bool) -> Rect {
+        let resp = egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(128, 140, 200, 40))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(128, 140, 200, 60)))
+            .inner_margin(Margin::symmetric(10, 6))
+            .corner_radius(4.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let arrow = if open { "⏷" } else { "⏵" };
+                ui.label(RichText::new(format!("{arrow}  🗀  {category}")).strong());
+                ui.label(RichText::new(format!("({count})")).weak());
+            })
+            .response;
+        let resp = ui.interact(resp.rect, ui.id().with(("folder", category)), Sense::click());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() && !searching && self.dialog.is_none() && !self.dragging {
+            let folders = &mut self.settings.collapsed_folders;
+            if open {
+                folders.push(category.to_string());
+            } else {
+                folders.retain(|f| f != category);
+            }
+            self.persist();
+        }
+        resp.rect
+    }
 
-        let (rect, resp) = ui.allocate_exact_size(BUTTON_SIZE, Sense::click_and_drag());
+    fn sound_row(&mut self, ui: &mut Ui, id: &str, index: usize) {
+        let Some(sound) = self.library.get(id).cloned() else { return };
+        let global = self.settings.global_play_mode;
+        let opts = sound.play_options(global);
+
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
         self.drop_targets.push((rect, DropTarget::Sound(id.to_string())));
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
 
         let is_pressed = self.pressed.as_deref() == Some(id);
-        if ui.is_rect_visible(rect) {
-            let fill = if is_pressed && !self.dragging {
-                COLOR_FLASH
-            } else if self.engine.is_playing(id) {
-                COLOR_PLAYING
-            } else {
-                COLOR_DEFAULT
-            };
-            let drop_hover = self.dragging && !is_pressed && ui.rect_contains_pointer(rect);
-            let stroke = if drop_hover { Stroke::new(2.0_f32, COLOR_DROP) } else { Stroke::new(1.0_f32, COLOR_BORDER) };
-            let painter = ui.painter();
-            painter.rect(rect, 6.0, fill, stroke, StrokeKind::Inside);
+        let playing = self.engine.is_playing(id);
+        let fill = if is_pressed && !self.dragging {
+            COLOR_FLASH
+        } else if playing {
+            COLOR_PLAYING
+        } else if index % 2 == 1 {
+            ui.visuals().faint_bg_color
+        } else {
+            Color32::TRANSPARENT
+        };
+        let drop_hover = self.dragging && !is_pressed && ui.rect_contains_pointer(rect);
+        let stroke = if drop_hover { Stroke::new(2.0_f32, COLOR_DROP) } else { Stroke::NONE };
+        ui.painter().rect(rect, 4.0, fill, stroke, StrokeKind::Inside);
 
-            let mut job = LayoutJob::simple(name.clone(), FontId::proportional(13.0), Color32::WHITE, rect.width() - 12.0);
-            job.wrap.max_rows = 3;
-            job.halign = Align::Center;
-            let galley = ui.fonts(|f| f.layout_job(job));
-            let text_h = rect.height() - 24.0;
-            let top = rect.top() + 6.0 + ((text_h - galley.size().y) / 2.0).max(0.0);
-            painter.galley(pos2(rect.center().x, top), galley, Color32::WHITE);
-            if !hotkey.is_empty() {
-                painter.text(
-                    pos2(rect.center().x, rect.bottom() - 6.0),
-                    Align2::CENTER_BOTTOM,
-                    &hotkey,
-                    FontId::proportional(11.0),
-                    COLOR_HOTKEY,
-                );
-            }
+        let mut row = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(vec2(6.0, 0.0)))
+                .layout(egui::Layout::right_to_left(Align::Center)),
+        );
+        row.spacing_mut().item_spacing.x = COL_GAP;
+        if self.dialog.is_some() || self.dragging {
+            row.disable();
         }
+
+        // De droite à gauche : début / fin, reprise, mode, volume, raccourci, puis le nom.
+        let trim = if sound.is_trimmed() {
+            let end = if sound.end_ms == 0 { sound.duration_ms } else { sound.end_ms };
+            format!("✂ {} – {}", fmt_seconds(sound.start_ms), fmt_seconds(end))
+        } else {
+            "Son entier".to_string()
+        };
+        if row.add_sized([COL_TRIM, 22.0], egui::Button::new(trim)).on_hover_text("Choisir le début et la fin du son").clicked() {
+            self.open_playback_dialog(&sound);
+        }
+
+        let mut resume = sound.resume;
+        let toggle = opts.mode == PlayMode::Toggle;
+        let r = row
+            .add_enabled_ui(toggle, |ui| ui.add_sized([COL_RESUME, 22.0], egui::Checkbox::without_text(&mut resume)))
+            .inner
+            .on_hover_text("Mode Bascule : reprendre là où le son s'est arrêté la dernière fois, au lieu du début")
+            .on_disabled_hover_text("Disponible uniquement en mode Bascule");
+        if r.changed() {
+            if let Some(s) = self.library.get_mut(id) {
+                s.resume = resume;
+            }
+            self.persist();
+        }
+
+        let mut mode = sound.play_mode;
+        let shown = mode.map_or("Global", |m| m.label());
+        let combo = egui::ComboBox::from_id_salt(("mode", id)).width(COL_MODE).selected_text(shown).show_ui(&mut row, |ui| {
+            ui.selectable_value(&mut mode, None, format!("Global ({})", global.label()));
+            for m in PlayMode::ALL {
+                ui.selectable_value(&mut mode, Some(m), m.label());
+            }
+        });
+        if mode.is_none() {
+            combo.response.on_hover_text(format!("Mode global : {}", global.label()));
+        }
+        if mode != sound.play_mode {
+            if let Some(s) = self.library.get_mut(id) {
+                s.play_mode = mode;
+            }
+            self.persist();
+        }
+
+        let mut pct = (sound.volume * 100.0).round() as u32;
+        row.spacing_mut().slider_width = COL_VOLUME - 48.0;
+        let r = row.add(egui::Slider::new(&mut pct, 0..=100).suffix("%")).on_hover_text("Volume du son");
+        if r.changed() {
+            let volume = pct as f32 / 100.0;
+            if let Some(s) = self.library.get_mut(id) {
+                s.volume = volume;
+            }
+            self.engine.set_volume(id, volume);
+        }
+        // Sauvegarde à la fin du glissement, pas à chaque image.
+        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+            self.persist();
+        }
+
+        let (hotkey, hotkey_color) = if sound.has_hotkey() {
+            (sound.hotkey_label.clone(), COLOR_HOTKEY)
+        } else {
+            ("—".to_string(), row.visuals().weak_text_color())
+        };
+        let r = row.add_sized([COL_HOTKEY, 22.0], egui::Button::new(RichText::new(hotkey).color(hotkey_color)).frame(false));
+        if r.on_hover_text("Cliquer pour définir le raccourci").clicked() {
+            self.open_hotkey_dialog(&sound);
+        }
+
+        // Zone du nom : l'appui joue le son, le glissement déplace la ligne.
+        let name_rect = row.available_rect_before_wrap();
+        let resp = ui.interact(name_rect, ui.id().with(("sound", id)), Sense::click_and_drag());
+        let text_color = ui.visuals().strong_text_color();
+        let icon = if playing && opts.mode != PlayMode::Add { "⏹" } else { "▶" };
+        let painter = ui.painter_at(name_rect);
+        painter.text(
+            pos2(name_rect.left() + 10.0, name_rect.center().y),
+            Align2::CENTER_CENTER,
+            icon,
+            FontId::proportional(14.0),
+            if playing { text_color } else { ui.visuals().weak_text_color() },
+        );
+        let mut job = LayoutJob::simple_singleline(sound.name.clone(), FontId::proportional(14.0), text_color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((name_rect.width() - 28.0).max(10.0));
+        let galley = ui.fonts(|f| f.layout_job(job));
+        painter.galley(pos2(name_rect.left() + 24.0, name_rect.center().y - galley.size().y / 2.0), galley, text_color);
 
         // Le son démarre dès l'appui (pas au relâchement) pour minimiser la latence.
         if self.dialog.is_none()
@@ -528,15 +644,17 @@ impl SoundboardApp {
         {
             self.pressed = Some(id.to_string());
             self.dragging = false;
-            self.engine.press(id, volume, mode);
+            self.engine.press(id, &opts);
         }
-
         if self.dialog.is_none() {
             resp.context_menu(|ui| self.sound_menu(ui, id));
         }
         if !self.dragging {
-            let tip = if duration > 0 { format!("{name} — {:.1} s", duration as f64 / 1000.0) } else { name };
-            resp.on_hover_text(tip);
+            let mut tip = sound.name.clone();
+            if sound.duration_ms > 0 {
+                tip += &format!(" — {}", fmt_seconds(sound.duration_ms));
+            }
+            resp.on_hover_text(tip + "\nClic : jouer · Glisser : déplacer · Clic droit : options");
         }
     }
 
@@ -560,15 +678,9 @@ impl SoundboardApp {
             ui.close_menu();
             self.open_move_dialog(&sound);
         }
-        let suffix = sound.play_mode.map_or("[global]".to_string(), |m| format!("[{}]", m.label()));
-        if ui.button(format!("Mode de lecture... {suffix}")).clicked() {
+        if ui.button("Début et fin...").clicked() {
             ui.close_menu();
-            self.open_dialog(Dialog::Mode { id: id.into(), name: sound.name.clone(), choice: sound.play_mode });
-        }
-        let pct = (sound.volume * 100.0).round() as u32;
-        if ui.button(format!("Volume : {pct}%")).clicked() {
-            ui.close_menu();
-            self.open_dialog(Dialog::Volume { id: id.into(), name: sound.name.clone(), value: pct });
+            self.open_playback_dialog(&sound);
         }
         ui.separator();
         if ui.button(RichText::new("Supprimer").color(Color32::from_rgb(220, 80, 80))).clicked() {
@@ -708,4 +820,33 @@ async fn portal_pick_files(title: &str) -> Result<Vec<PathBuf>, String> {
         Err(ashpd::Error::Response(ResponseError::Cancelled)) => Ok(Vec::new()),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// Titres des colonnes, alignés sur les lignes de sons.
+fn column_headers(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+    let mut row = ui.new_child(
+        egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 0.0))).layout(egui::Layout::right_to_left(Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = COL_GAP;
+    // Largeur réelle d'une liste déroulante : contenu + flèche.
+    let mode_width = COL_MODE + row.spacing().icon_width + row.spacing().icon_spacing + 2.0 * row.spacing().button_padding.x;
+    for (title, width) in [
+        ("Début / fin", COL_TRIM),
+        ("Reprise", COL_RESUME),
+        ("Mode", mode_width),
+        ("Volume", COL_VOLUME),
+        ("Raccourci", COL_HOTKEY),
+    ] {
+        row.add_sized([width, 18.0], egui::Label::new(RichText::new(title).small().weak()));
+    }
+    row.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+        ui.add_space(24.0);
+        ui.label(RichText::new("Son").small().weak());
+    });
+}
+
+/// « 1,25 s » (virgule décimale française).
+fn fmt_seconds(ms: u64) -> String {
+    format!("{:.2} s", ms as f64 / 1000.0).replace('.', ",")
 }

@@ -41,6 +41,9 @@ struct SoundEntry {
     hotkey_key_code: i64,
     hotkey_modifiers: i64,
     play_mode: Option<PlayMode>,
+    resume: bool,
+    start_ms: u64,
+    end_ms: u64,
 }
 
 impl Default for SoundEntry {
@@ -55,6 +58,9 @@ impl Default for SoundEntry {
             hotkey_key_code: 0,
             hotkey_modifiers: 0,
             play_mode: None,
+            resume: false,
+            start_ms: 0,
+            end_ms: 0,
         }
     }
 }
@@ -71,6 +77,9 @@ impl SoundEntry {
             hotkey_key_code: s.hotkey_key_code.into(),
             hotkey_modifiers: s.hotkey_modifiers.into(),
             play_mode: s.play_mode,
+            resume: s.resume,
+            start_ms: s.start_ms,
+            end_ms: s.end_ms,
         }
     }
 
@@ -90,6 +99,10 @@ impl SoundEntry {
         s.hotkey_modifiers = u32::try_from(self.hotkey_modifiers).unwrap_or(0) & 0xF;
         s.hotkey_label = if s.hotkey_key_code == 0 { String::new() } else { self.hotkey_label };
         s.play_mode = self.play_mode;
+        s.resume = self.resume;
+        s.start_ms = self.start_ms;
+        // Une fin placée avant le début est ignorée.
+        s.end_ms = if self.end_ms > self.start_ms { self.end_ms } else { 0 };
         s
     }
 }
@@ -221,6 +234,22 @@ mod tests {
         assert_eq!(sounds[0].play_mode, None);
         assert_eq!(sounds[1].name, "klaxon");
         assert_eq!(sounds[1].play_mode, Some(PlayMode::Add));
+        assert!(!sounds[0].resume);
+        assert_eq!((sounds[0].start_ms, sounds[0].end_ms), (0, 0));
+    }
+
+    #[test]
+    fn round_trip_playback_options() {
+        let mut s = Sound::new("C:/sons/a.wav");
+        s.resume = true;
+        s.start_ms = 1500;
+        s.end_ms = 4000;
+        let mut bad = Sound::new("C:/sons/b.wav");
+        bad.start_ms = 3000;
+        bad.end_ms = 1000;
+        let (_, sounds) = parse(&to_json(&AppSettings::default(), &[s.clone(), bad])).unwrap();
+        assert_eq!(sounds[0], s);
+        assert_eq!((sounds[1].start_ms, sounds[1].end_ms), (3000, 0));
     }
 
     #[test]

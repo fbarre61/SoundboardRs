@@ -37,9 +37,13 @@ Désinstallation : `sudo pacman -R soundboard-rs-git`.
 
 Particularités Linux :
 
-- **Raccourcis globaux** : déclarés au portail XDG `GlobalShortcuts`. Au premier enregistrement,
-  KDE demande de confirmer ; les touches restent modifiables dans
-  *Configuration du système › Clavier › Raccourcis › Soundboard*.
+- **Raccourcis globaux** : lus directement sur le clavier (`/dev/input`), sans bloquer les touches :
+  un raccourci sur « P » n'empêche pas d'écrire « p » dans Discord. Il faut être dans le groupe
+  `input` : `sudo usermod -aG input $USER`, puis se reconnecter. Les lettres suivent la disposition
+  configurée dans KDE (AZERTY…).
+  Sans ce droit, l'application se rabat sur le portail XDG `GlobalShortcuts` : KDE réserve alors
+  les touches choisies à la soundboard (elles ne s'écrivent plus ailleurs). Ces raccourcis se
+  gèrent dans *Configuration du système › Clavier › Raccourcis › Soundboard*.
 - **Micro pour Discord** : en activant l'injection, l'application crée un micro virtuel PipeWire
   **« Soundboard Micro »** (votre voix + les sons) ; choisissez-le comme micro dans Discord.
   Il est retiré à la fermeture de l'application.
@@ -56,6 +60,15 @@ cargo run            # mode debug (avec console pour les logs)
 cargo test           # tests unitaires
 cargo check --target x86_64-unknown-linux-gnu   # vérifier la partie Linux depuis Windows
 ```
+
+Binaire Linux depuis Windows (Docker Desktop, conteneur Arch ; modifications non commitées
+comprises) : `.\packaging\docker\build-linux.ps1` (`-Test` pour lancer aussi les tests).
+Résultat : `target\linux\soundboard-rs`.
+
+Paquet Arch depuis Windows, même procédure que la CI (`archlinux:latest` + `makepkg`, tests
+compris ; modifications non commitées incluses via un commit temporaire dans le conteneur) :
+`.\packaging\docker\build-arch-package.ps1`. Résultat : `dist\soundboard-rs-git-*.pkg.tar.zst`,
+à installer avec `sudo pacman -U`.
 
 Chaque push lance une compilation Windows et un `makepkg` dans un conteneur Arch
 (GitHub Actions) ; les binaires sont disponibles dans les artefacts du workflow.

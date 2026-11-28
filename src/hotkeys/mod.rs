@@ -12,6 +12,8 @@
 //! pour garder un format de configuration unique.
 
 pub mod keys;
+#[cfg(any(target_os = "linux", test))]
+mod evdev;
 #[cfg(target_os = "linux")]
 mod portal;
 
@@ -20,21 +22,32 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::audio::AudioEngine;
-use crate::model::PlayMode;
+use crate::model::{PlayMode, PlayOptions};
 
 /// Identifiant d'application (fichier .desktop, app_id Wayland, portail).
 pub const APP_ID: &str = "io.github.fbarre61.Soundboard";
 
-/// Vrai quand la capture d'un raccourci doit être alimentée par l'interface (pas d'accès global
-/// au clavier sous Wayland).
-pub const CAPTURE_FROM_UI: bool = !cfg!(windows);
+/// Vrai quand la capture d'un raccourci doit être alimentée par l'interface : sous Linux avec le
+/// portail, l'application ne voit pas le clavier hors de sa fenêtre.
+pub fn capture_from_ui() -> bool {
+    #[cfg(target_os = "linux")]
+    return !evdev::active();
+    #[cfg(not(target_os = "linux"))]
+    return !cfg!(windows);
+}
+
+/// Avertissement à afficher sur le fonctionnement des raccourcis (Linux : repli sur le portail).
+static NOTICE: OnceLock<String> = OnceLock::new();
+
+pub fn notice() -> Option<&'static str> {
+    NOTICE.get().map(String::as_str)
+}
 
 #[derive(Clone)]
 pub struct SoundBinding {
     pub sound_id: String,
     pub name: String,
-    pub volume: f32,
-    pub mode: PlayMode,
+    pub opts: PlayOptions,
 }
 
 #[derive(Clone)]
@@ -122,7 +135,7 @@ pub fn set_bindings(sounds: impl IntoIterator<Item = (u32, u32, SoundBinding)>, 
         if vk == 0 {
             continue;
         }
-        if binding.mode == PlayMode::Hold {
+        if binding.opts.mode == PlayMode::Hold {
             release.entry(vk).or_default().push(binding.sound_id.clone());
         }
         let id = sound_shortcut_id(&binding.sound_id, vk, mods);
@@ -203,7 +216,7 @@ impl HookState {
         }
         let action = self.press.read().unwrap_or_else(|e| e.into_inner()).get(&(vk, mods)).cloned();
         match action {
-            Some(Action::Sound(b)) => self.engine.press(&b.sound_id, b.volume, b.mode),
+            Some(Action::Sound(b)) => self.engine.press(&b.sound_id, &b.opts),
             Some(Action::StopAll) => self.engine.stop_all(),
             None => return,
         }
@@ -238,8 +251,8 @@ impl HookState {
         }
         let action = self.by_id.read().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
         match (action, active) {
-            (Some(Action::Sound(b)), true) => self.engine.press(&b.sound_id, b.volume, b.mode),
-            (Some(Action::Sound(b)), false) => self.engine.release(&b.sound_id, b.mode),
+            (Some(Action::Sound(b)), true) => self.engine.press(&b.sound_id, &b.opts),
+            (Some(Action::Sound(b)), false) => self.engine.release(&b.sound_id, b.opts.mode),
             (Some(Action::StopAll), true) => self.engine.stop_all(),
             _ => return,
         }
@@ -248,7 +261,35 @@ impl HookState {
 }
 
 #[cfg(target_os = "linux")]
-use portal as platform;
+mod platform {
+    use super::{NOTICE, PortalShortcut, evdev, portal};
+    use crate::applog;
+
+    /// Lecture directe du clavier si possible (les touches restent utilisables ailleurs), sinon
+    /// portail XDG (KDE réserve alors les touches choisies à la soundboard).
+    pub fn start() -> Result<(), String> {
+        match evdev::start() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                applog::write(&format!("Lecture directe du clavier impossible : {e} ; repli sur le portail XDG"));
+                let _ = NOTICE.set(
+                    concat!(
+                        "Raccourcis via KDE : les touches choisies sont réservées à la soundboard. ",
+                        "Pour qu'elles restent utilisables ailleurs : sudo usermod -aG input $USER, puis reconnectez-vous."
+                    )
+                    .into(),
+                );
+                portal::start()
+            }
+        }
+    }
+
+    pub fn bindings_changed(list: Vec<PortalShortcut>) {
+        if !evdev::active() {
+            portal::bindings_changed(list);
+        }
+    }
+}
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod platform {

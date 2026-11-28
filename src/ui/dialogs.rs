@@ -3,12 +3,14 @@
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align2, Key, RichText, Ui};
+use eframe::egui::{self, Align2, Color32, Key, Rect, RichText, Sense, Stroke, Ui, pos2};
 
 use super::{SoundboardApp, first_line, injection_status};
 use crate::audio::{self, DeviceInfo, DeviceLists};
 use crate::hotkeys::{self, keys};
-use crate::model::{PlayMode, Sound};
+use crate::model::{PlayOptions, Sound};
+
+const ACCENT: Color32 = Color32::from_rgb(30, 144, 255);
 
 const NO_FOLDER: &str = "(Sans dossier)";
 const NEW_FOLDER: &str = "+ Nouveau dossier...";
@@ -20,8 +22,7 @@ pub enum Dialog {
     Rename { id: String, text: String },
     NewFolder { name: String },
     MoveFolder { id: String, name: String, folders: Vec<String>, choice: String, new_name: String },
-    Mode { id: String, name: String, choice: Option<PlayMode> },
-    Volume { id: String, name: String, value: u32 },
+    Playback(Box<PlaybackDraft>),
     ConfirmDelete { id: String, name: String },
     Hotkey { id: String, name: String, rx: Option<Receiver<(u32, u32)>>, captured: Option<(u32, u32, Instant)> },
     Settings(Box<SettingsDraft>),
@@ -44,6 +45,32 @@ pub struct SettingsDraft {
     gain_on_open: f32,
     local_on_open: f32,
 }
+
+/// Réglages de lecture d'un son en cours d'édition.
+pub struct PlaybackDraft {
+    id: String,
+    name: String,
+    start_ms: u64,
+    /// Toujours une vraie position ici (la durée quand le son va jusqu'au bout).
+    end_ms: u64,
+    duration_ms: u64,
+    /// Forme d'onde (`None` : son pas encore chargé).
+    peaks: Option<Vec<f32>>,
+    /// Poignée déplacée à la souris sur la forme d'onde.
+    grab: Option<Handle>,
+    /// Vrai si l'écoute a été lancée depuis cette fenêtre.
+    previewing: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Handle {
+    Start,
+    End,
+}
+
+const WAVE_SIZE: egui::Vec2 = egui::vec2(380.0, 72.0);
+/// Écart minimal entre début et fin.
+const MIN_SPAN_MS: u64 = 10;
 
 /// Identifiant du premier périphérique dont l'identifiant ou le libellé contient `saved`
 /// (insensible à la casse), sinon vide.
@@ -119,6 +146,132 @@ impl SoundboardApp {
             choice,
             new_name: String::new(),
         });
+    }
+
+    pub(super) fn open_playback_dialog(&mut self, sound: &Sound) {
+        let duration_ms = sound.duration_ms;
+        let end_ms = if sound.end_ms == 0 || sound.end_ms > duration_ms { duration_ms } else { sound.end_ms };
+        let draft = PlaybackDraft {
+            id: sound.id.clone(),
+            name: sound.name.clone(),
+            start_ms: sound.start_ms.min(end_ms.saturating_sub(MIN_SPAN_MS)),
+            end_ms,
+            duration_ms,
+            peaks: self.engine.peaks(&sound.id, WAVE_SIZE.x as usize / 2),
+            grab: None,
+            previewing: false,
+        };
+        self.open_dialog(Dialog::Playback(Box::new(draft)));
+    }
+
+    /// Retourne true quand la fenêtre doit se fermer.
+    fn playback_ui(&mut self, ui: &mut Ui, d: &mut PlaybackDraft) -> bool {
+        ui.label("Faites glisser les barres pour choisir la partie du son à jouer.");
+        ui.add_space(6.0);
+        let ready = d.duration_ms > 0 && d.peaks.is_some();
+        if ready {
+            self.trim_ui(ui, d);
+        } else {
+            ui.label(RichText::new("Son en cours de chargement ou illisible.").weak());
+        }
+
+        let (ok, cancel) = ok_cancel(ui);
+        if ok && ready {
+            if let Some(s) = self.library.get_mut(&d.id) {
+                s.start_ms = d.start_ms;
+                s.end_ms = if d.end_ms >= d.duration_ms { 0 } else { d.end_ms };
+            }
+            self.persist();
+        }
+        if (ok || cancel) && d.previewing {
+            self.engine.stop(&d.id);
+        }
+        ok || cancel
+    }
+
+    fn trim_ui(&mut self, ui: &mut Ui, d: &mut PlaybackDraft) {
+        let (rect, resp) = ui.allocate_exact_size(WAVE_SIZE, Sense::click_and_drag());
+        let dur = d.duration_ms as f32;
+        let x_of = |ms: u64| rect.left() + rect.width() * (ms as f32 / dur);
+        let ms_of = |x: f32| (((x - rect.left()) / rect.width()).clamp(0.0, 1.0) * dur).round() as u64;
+
+        // Poignée la plus proche au clic, puis suivie pendant le glissement.
+        if let Some(p) = resp.interact_pointer_pos() {
+            if resp.drag_started() || resp.clicked() || d.grab.is_none() {
+                let nearer_start = (p.x - x_of(d.start_ms)).abs() <= (p.x - x_of(d.end_ms)).abs();
+                d.grab = Some(if nearer_start { Handle::Start } else { Handle::End });
+            }
+            let ms = ms_of(p.x);
+            match d.grab {
+                Some(Handle::Start) => d.start_ms = ms.min(d.end_ms.saturating_sub(MIN_SPAN_MS)),
+                Some(Handle::End) => d.end_ms = ms.max(d.start_ms + MIN_SPAN_MS).min(d.duration_ms),
+                None => {}
+            }
+        }
+        if !resp.is_pointer_button_down_on() {
+            d.grab = None;
+        }
+
+        let visuals = ui.visuals();
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4.0, visuals.extreme_bg_color);
+        let (sel_l, sel_r) = (x_of(d.start_ms), x_of(d.end_ms));
+        painter.rect_filled(Rect::from_x_y_ranges(sel_l..=sel_r, rect.y_range()), 0.0, ACCENT.gamma_multiply(0.18));
+        if let Some(peaks) = &d.peaks {
+            let bar_w = rect.width() / peaks.len() as f32;
+            let mid = rect.center().y;
+            for (i, &p) in peaks.iter().enumerate() {
+                let x = rect.left() + (i as f32 + 0.5) * bar_w;
+                let h = (p.min(1.0) * rect.height() * 0.45).max(0.5);
+                let color = if (sel_l..=sel_r).contains(&x) { ACCENT } else { visuals.weak_text_color().gamma_multiply(0.5) };
+                painter.line_segment([pos2(x, mid - h), pos2(x, mid + h)], Stroke::new(bar_w.max(1.0) * 0.7, color));
+            }
+        }
+        for x in [sel_l, sel_r] {
+            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(2.0_f32, visuals.strong_text_color()));
+        }
+        let hover = resp.hovered() || d.grab.is_some();
+        resp.on_hover_cursor(if hover { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::Default });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let max_s = d.duration_ms as f64 / 1000.0;
+            let span = MIN_SPAN_MS as f64 / 1000.0;
+            let mut start = d.start_ms as f64 / 1000.0;
+            let mut end = d.end_ms as f64 / 1000.0;
+            ui.label("Début :");
+            if ui.add(seconds(&mut start, 0.0..=(end - span).max(0.0))).changed() {
+                d.start_ms = (start * 1000.0).round() as u64;
+            }
+            ui.label("Fin :");
+            if ui.add(seconds(&mut end, (start + span).min(max_s)..=max_s)).changed() {
+                d.end_ms = (end * 1000.0).round() as u64;
+            }
+            ui.label(RichText::new(format!("/ {max_s:.2} s")).weak());
+        });
+        ui.horizontal(|ui| {
+            let playing = d.previewing && self.engine.is_playing(&d.id);
+            if ui.button(if playing { "⏹ Arrêter" } else { "▶ Écouter" }).clicked() {
+                if playing {
+                    self.engine.stop(&d.id);
+                } else {
+                    let opts = PlayOptions { start_ms: d.start_ms, end_ms: d.end_ms, ..self.preview_options(&d.id) };
+                    self.engine.play(&d.id, &opts);
+                    d.previewing = true;
+                }
+            }
+            if ui.button("Réinitialiser").clicked() {
+                d.start_ms = 0;
+                d.end_ms = d.duration_ms;
+            }
+        });
+        if d.previewing {
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
+        }
+    }
+
+    fn preview_options(&self, id: &str) -> PlayOptions {
+        self.library.get(id).map(|s| s.play_options(self.settings.global_play_mode)).unwrap_or_default()
     }
 
     pub(super) fn open_settings(&mut self) {
@@ -218,34 +371,8 @@ impl SoundboardApp {
                 })
             }
 
-            Dialog::Mode { id, name, choice } => modal(ctx, "Mode de lecture", |ui| {
-                ui.label(format!("Mode de lecture pour \"{name}\" :"));
-                let global = format!("Global ({})", self.settings.global_play_mode.label());
-                ui.radio_value(choice, None, global);
-                for m in PlayMode::ALL {
-                    ui.radio_value(choice, Some(m), m.label());
-                }
-                let (ok, cancel) = ok_cancel(ui);
-                if ok {
-                    if let Some(s) = self.library.get_mut(id) {
-                        s.play_mode = *choice;
-                    }
-                    self.persist();
-                }
-                close = ok || cancel;
-            }),
-
-            Dialog::Volume { id, name, value } => modal(ctx, &format!("Volume de {name}"), |ui| {
-                ui.label("Volume du son :");
-                ui.add(egui::Slider::new(value, 0..=100).step_by(10.0).suffix("%"));
-                let (ok, cancel) = ok_cancel(ui);
-                if ok {
-                    if let Some(s) = self.library.get_mut(id) {
-                        s.volume = *value as f32 / 100.0;
-                    }
-                    self.persist();
-                }
-                close = ok || cancel;
+            Dialog::Playback(d) => modal(ctx, &format!("Début et fin — {}", d.name), |ui| {
+                close = self.playback_ui(ui, d);
             }),
 
             Dialog::ConfirmDelete { id, name } => modal(ctx, "Confirmer la suppression", |ui| {
@@ -459,6 +586,11 @@ impl SoundboardApp {
         };
         self.persist();
     }
+}
+
+/// Champ de saisie d'une position en secondes.
+fn seconds(value: &mut f64, range: std::ops::RangeInclusive<f64>) -> egui::DragValue<'_> {
+    egui::DragValue::new(value).range(range).speed(0.01).fixed_decimals(2).suffix(" s")
 }
 
 #[cfg(test)]

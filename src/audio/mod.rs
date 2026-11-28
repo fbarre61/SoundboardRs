@@ -13,13 +13,14 @@ mod pulse;
 mod streams;
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use mixer::Mixer;
 
-use crate::model::{MicContent, PlayMode};
+use crate::model::{MicContent, PlayMode, PlayOptions};
 
 /// Format interne unique : float 32 bits, mono, 48 kHz.
 pub const RATE: u32 = 48_000;
@@ -112,6 +113,8 @@ pub struct AudioEngine {
     /// Contenu du micro virtuel.
     voice: Arc<AtomicBool>,
     inject_sounds: AtomicBool,
+    /// Position où chaque son a été interrompu (reprise en mode Bascule).
+    stopped_at: Mutex<HashMap<String, usize>>,
 }
 
 impl AudioEngine {
@@ -130,6 +133,7 @@ impl AudioEngine {
             cmd: tx,
             voice: Arc::new(AtomicBool::new(true)),
             inject_sounds: AtomicBool::new(true),
+            stopped_at: Mutex::default(),
         })
     }
 
@@ -204,7 +208,7 @@ impl AudioEngine {
         if !content.sounds()
             && let Some(m) = self.injection_mixer()
         {
-            m.clear();
+            let _ = m.clear();
         }
         if self.voice.swap(content.voice(), Ordering::Relaxed) != content.voice() {
             let _ = self.cmd.send(Command::SetVoice(content.voice()));
@@ -219,6 +223,7 @@ impl AudioEngine {
 
     pub fn unload(&self, id: &str) {
         self.stop(id);
+        self.lock_stopped().remove(id);
         self.pcm.write().unwrap_or_else(|e| e.into_inner()).remove(id);
     }
 
@@ -229,11 +234,11 @@ impl AudioEngine {
     // ── Lecture ─────────────────────────────────────────────────────────────
 
     /// Appui sur un bouton ou un raccourci.
-    pub fn press(&self, id: &str, volume: f32, mode: PlayMode) {
-        match mode {
-            PlayMode::Toggle => self.toggle(id, volume),
-            PlayMode::Add => self.play_add(id, volume),
-            PlayMode::Hold => self.play(id, volume),
+    pub fn press(&self, id: &str, opts: &PlayOptions) {
+        match opts.mode {
+            PlayMode::Toggle => self.toggle(id, opts),
+            PlayMode::Add => self.play_add(id, opts),
+            PlayMode::Hold => self.play(id, opts),
         }
     }
 
@@ -244,41 +249,46 @@ impl AudioEngine {
         }
     }
 
-    /// Lance le son depuis le début (relance s'il joue déjà).
-    pub fn play(&self, id: &str, volume: f32) {
+    /// Lance le son depuis son début (relance s'il joue déjà).
+    pub fn play(&self, id: &str, opts: &PlayOptions) {
         if let Some(data) = self.data(id) {
             self.stop(id);
-            self.add_voice(id, data, volume);
+            self.start(id, data, opts, false);
         }
     }
 
     /// Mode Parallèle : ajoute une voix sans couper celles du même son.
-    pub fn play_add(&self, id: &str, volume: f32) {
+    pub fn play_add(&self, id: &str, opts: &PlayOptions) {
         if let Some(data) = self.data(id) {
-            self.add_voice(id, data, volume);
+            self.start(id, data, opts, false);
         }
     }
 
-    /// Mode Bascule : joue ou arrête selon l'état courant.
-    pub fn toggle(&self, id: &str, volume: f32) {
+    /// Mode Bascule : joue ou arrête selon l'état courant. Avec `resume`, repart de l'endroit
+    /// où le son a été arrêté.
+    pub fn toggle(&self, id: &str, opts: &PlayOptions) {
         if self.is_playing(id) {
             self.stop(id);
-        } else {
-            self.play(id, volume);
+        } else if let Some(data) = self.data(id) {
+            self.start(id, data, opts, opts.resume);
         }
     }
 
     pub fn stop(&self, id: &str) {
-        self.local.remove(id);
-        if let Some(m) = self.injection_mixer() {
-            m.remove(id);
+        let local = self.local.remove(id);
+        let injected = self.injection_mixer().and_then(|m| m.remove(id));
+        if let Some(pos) = local.or(injected) {
+            self.lock_stopped().insert(id.to_string(), pos);
         }
     }
 
     pub fn stop_all(&self) {
-        self.local.clear();
-        if let Some(m) = self.injection_mixer() {
-            m.clear();
+        let mut positions = self.injection_mixer().map(|m| m.clear()).unwrap_or_default();
+        // Le casque l'emporte : ajoutées en dernier, ses positions écrasent celles du micro.
+        positions.extend(self.local.clear());
+        let mut stopped = self.lock_stopped();
+        for (id, pos) in positions {
+            stopped.insert(id.to_string(), pos);
         }
     }
 
@@ -286,16 +296,62 @@ impl AudioEngine {
         self.local.is_playing(id) || self.injection_mixer().is_some_and(|m| m.is_playing(id))
     }
 
+    /// Volume d'un son, appliqué immédiatement s'il joue.
+    pub fn set_volume(&self, id: &str, volume: f32) {
+        self.local.set_gain(id, volume);
+        if let Some(m) = self.injection_mixer() {
+            m.set_gain(id, volume);
+        }
+    }
+
     pub fn any_playing(&self) -> bool {
         self.local.has_voices() || self.injection_mixer().is_some_and(|m| m.has_voices())
     }
 
-    fn add_voice(&self, id: &str, data: Arc<[f32]>, volume: f32) {
-        if let Some(m) = self.injection_mixer().filter(|_| self.inject_sounds.load(Ordering::Relaxed)) {
-            m.add(id, data.clone(), volume);
-        }
-        self.local.add(id, data, volume);
+    /// Amplitude maximale de `buckets` tranches égales du son (forme d'onde), ou `None` s'il
+    /// n'est pas chargé.
+    pub fn peaks(&self, id: &str, buckets: usize) -> Option<Vec<f32>> {
+        let data = self.data(id)?;
+        let buckets = buckets.max(1);
+        Some(
+            (0..buckets)
+                .map(|i| {
+                    let a = i * data.len() / buckets;
+                    let b = ((i + 1) * data.len() / buckets).max(a + 1).min(data.len());
+                    data.get(a..b).map_or(0.0, |s| s.iter().fold(0.0_f32, |m, x| m.max(x.abs())))
+                })
+                .collect(),
+        )
     }
+
+    fn lock_stopped(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+        self.stopped_at.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Démarre une voix sur la plage début / fin du son. La position d'arrêt mémorisée est
+    /// toujours consommée : elle ne sert qu'à la reprise qui suit immédiatement l'arrêt.
+    fn start(&self, id: &str, data: Arc<[f32]>, opts: &PlayOptions, resume: bool) {
+        let range = sample_range(opts, data.len());
+        let stopped = self.lock_stopped().remove(id);
+        let from = match stopped {
+            Some(pos) if resume && range.contains(&pos) => pos,
+            _ => range.start,
+        };
+        let range = from..range.end;
+        if let Some(m) = self.injection_mixer().filter(|_| self.inject_sounds.load(Ordering::Relaxed)) {
+            m.add_range(id, data.clone(), opts.volume, range.clone());
+        }
+        self.local.add_range(id, data, opts.volume, range);
+    }
+}
+
+/// Plage d'échantillons à jouer d'après le début / la fin réglés (fin 0 = fin du fichier).
+/// Une plage invalide (début après la fin) joue tout le son.
+fn sample_range(opts: &PlayOptions, len: usize) -> Range<usize> {
+    let to_samples = |ms: u64| usize::try_from(ms.saturating_mul(u64::from(RATE)) / 1000).unwrap_or(usize::MAX);
+    let start = to_samples(opts.start_ms).min(len);
+    let end = if opts.end_ms == 0 { len } else { to_samples(opts.end_ms).min(len) };
+    if start < end { start..end } else { 0..len }
 }
 
 #[cfg(test)]
@@ -308,19 +364,23 @@ mod tests {
         e
     }
 
+    fn mode(mode: PlayMode) -> PlayOptions {
+        PlayOptions { mode, ..Default::default() }
+    }
+
     #[test]
     fn toggle_plays_then_stops() {
         let e = engine_with("a");
-        e.press("a", 1.0, PlayMode::Toggle);
+        e.press("a", &mode(PlayMode::Toggle));
         assert!(e.is_playing("a"));
-        e.press("a", 1.0, PlayMode::Toggle);
+        e.press("a", &mode(PlayMode::Toggle));
         assert!(!e.is_playing("a"));
     }
 
     #[test]
     fn hold_stops_on_release_only() {
         let e = engine_with("a");
-        e.press("a", 1.0, PlayMode::Hold);
+        e.press("a", &mode(PlayMode::Hold));
         e.release("a", PlayMode::Toggle);
         assert!(e.is_playing("a"));
         e.release("a", PlayMode::Hold);
@@ -330,10 +390,10 @@ mod tests {
     #[test]
     fn unknown_or_unloaded_sound_is_ignored() {
         let e = engine_with("a");
-        e.press("zzz", 1.0, PlayMode::Add);
+        e.press("zzz", &mode(PlayMode::Add));
         assert!(!e.any_playing());
-        e.press("a", 1.0, PlayMode::Add);
-        e.press("a", 1.0, PlayMode::Add);
+        e.press("a", &mode(PlayMode::Add));
+        e.press("a", &mode(PlayMode::Add));
         e.unload("a");
         assert!(!e.any_playing());
     }
@@ -342,9 +402,60 @@ mod tests {
     fn stop_all_clears_everything() {
         let e = engine_with("a");
         e.insert_pcm("b", vec![0.1; 100]);
-        e.press("a", 1.0, PlayMode::Add);
-        e.press("b", 1.0, PlayMode::Add);
+        e.press("a", &mode(PlayMode::Add));
+        e.press("b", &mode(PlayMode::Add));
         e.stop_all();
         assert!(!e.any_playing());
+    }
+
+    #[test]
+    fn sample_range_from_start_and_end() {
+        let o = |start_ms, end_ms| PlayOptions { start_ms, end_ms, ..Default::default() };
+        assert_eq!(sample_range(&o(0, 0), 96_000), 0..96_000);
+        assert_eq!(sample_range(&o(500, 1500), 96_000), 24_000..72_000);
+        assert_eq!(sample_range(&o(500, 0), 96_000), 24_000..96_000);
+        assert_eq!(sample_range(&o(0, 9_000), 96_000), 0..96_000, "fin au-delà du fichier");
+        assert_eq!(sample_range(&o(1500, 500), 96_000), 0..96_000, "plage invalide");
+        assert_eq!(sample_range(&o(5_000, 0), 96_000), 0..96_000, "début au-delà du fichier");
+    }
+
+    /// Avance la lecture comme si le casque avait lu `n` échantillons.
+    fn advance(e: &AudioEngine, n: usize) {
+        let mut buf = vec![0.0; n];
+        e.local.read(&mut buf);
+    }
+
+    #[test]
+    fn toggle_resume_continues_where_it_stopped() {
+        let e = engine_with("a");
+        let opts = PlayOptions { mode: PlayMode::Toggle, resume: true, ..Default::default() };
+        e.press("a", &opts);
+        advance(&e, 1000);
+        e.press("a", &opts); // arrêt à 1000
+        e.press("a", &opts); // reprise
+        assert_eq!(e.local.remove("a"), Some(1000));
+    }
+
+    #[test]
+    fn toggle_without_resume_restarts_at_start() {
+        let e = engine_with("a");
+        let opts = PlayOptions { mode: PlayMode::Toggle, start_ms: 100, ..Default::default() };
+        e.press("a", &opts);
+        advance(&e, 1000);
+        e.press("a", &opts);
+        e.press("a", &opts);
+        assert_eq!(e.local.remove("a"), Some(4800));
+    }
+
+    #[test]
+    fn resume_outside_range_restarts_at_start() {
+        let e = engine_with("a");
+        let full = PlayOptions { mode: PlayMode::Toggle, resume: true, ..Default::default() };
+        e.press("a", &full);
+        advance(&e, 1000);
+        e.stop_all(); // arrêt à 1000, avant le nouveau début
+        let trimmed = PlayOptions { start_ms: 500, ..full };
+        e.press("a", &trimmed);
+        assert_eq!(e.local.remove("a"), Some(24_000));
     }
 }
