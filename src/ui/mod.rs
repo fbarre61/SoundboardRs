@@ -5,7 +5,7 @@ mod dialogs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
@@ -16,6 +16,7 @@ use crate::audio::{self, AudioEngine, InjectionInfo, RATE, decoder};
 use crate::config::{self, Loaded};
 use crate::hotkeys::{self, SoundBinding};
 use crate::model::{AppSettings, MicContent, PlayMode, Sound, SoundLibrary};
+use crate::update::{self, CheckResult};
 use dialogs::Dialog;
 
 const ROW_HEIGHT: f32 = 30.0;
@@ -58,6 +59,14 @@ pub struct SoundboardApp {
     hotkeys_ok: bool,
     applied_dark: Option<bool>,
     injection: Option<InjectionInfo>,
+    /// Dernier résultat de la recherche de mise à jour.
+    update_state: update::State,
+    /// Recherche en cours.
+    update_rx: Option<Receiver<CheckResult>>,
+    /// Prochaine recherche automatique.
+    next_update_check: Instant,
+    /// Bandeau « nouvelle version » fermé (jusqu'au prochain démarrage).
+    update_banner_hidden: bool,
     #[cfg(target_os = "linux")]
     ctx: egui::Context,
     #[cfg(target_os = "linux")]
@@ -149,6 +158,10 @@ impl SoundboardApp {
             hotkeys_ok,
             applied_dark: None,
             injection,
+            update_state: update::State::Idle,
+            update_rx: None,
+            next_update_check: Instant::now(),
+            update_banner_hidden: false,
             #[cfg(target_os = "linux")]
             ctx: cc.egui_ctx.clone(),
             #[cfg(target_os = "linux")]
@@ -270,6 +283,67 @@ impl SoundboardApp {
                 }
             }
         }
+    }
+
+    // ── Mises à jour ────────────────────────────────────────────────────────
+
+    /// Recherche de mise à jour maintenant (sans effet si une recherche est déjà en cours).
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_rx.is_none() {
+            self.update_rx = Some(update::spawn_check(ctx.clone()));
+            self.next_update_check = Instant::now() + update::CHECK_INTERVAL;
+        }
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.update_rx {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("recherche interrompue".into())),
+            };
+            if let Some(result) = result {
+                self.update_rx = None;
+                // Un échec passager ne masque pas une version déjà trouvée.
+                if result.is_ok() || !matches!(self.update_state, update::State::Available(_)) {
+                    self.update_state = update::State::from_result(result);
+                }
+            }
+        }
+        if self.settings.check_updates {
+            let now = Instant::now();
+            if now >= self.next_update_check {
+                self.start_update_check(ctx);
+            }
+            ctx.request_repaint_after(self.next_update_check.saturating_duration_since(now));
+        }
+    }
+
+    /// Bandeau sous la barre d'outils quand une nouvelle version est publiée.
+    fn update_banner(&mut self, ctx: &egui::Context) {
+        let update::State::Available(release) = &self.update_state else { return };
+        if self.update_banner_hidden {
+            return;
+        }
+        let release = release.clone();
+        egui::TopBottomPanel::top("update_banner")
+            .frame(egui::Frame::side_top_panel(&ctx.style()).fill(Color32::from_rgba_unmultiplied(60, 120, 220, 45)))
+            .show(ctx, |ui| {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("⬆ Nouvelle version {} disponible", release.version)).strong());
+                    ui.label(RichText::new(format!("(installée : {})", update::CURRENT)).weak());
+                    if ui.button("Voir la version").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(&release.url));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("✕").on_hover_text("Masquer jusqu'au prochain démarrage").clicked() {
+                            self.update_banner_hidden = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+            });
     }
 
     // ── Glisser-déposer ─────────────────────────────────────────────────────
@@ -712,6 +786,7 @@ impl eframe::App for SoundboardApp {
         self.apply_theme(ctx);
         self.poll_loads();
         self.poll_picked();
+        self.poll_update(ctx);
         self.handle_os_drops(ctx);
         self.track_window(ctx);
         self.drop_targets.clear();
@@ -721,6 +796,7 @@ impl eframe::App for SoundboardApp {
             self.toolbar(ui);
             ui.add_space(2.0);
         });
+        self.update_banner(ctx);
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.add_space(2.0);
             ui.label(&self.status);

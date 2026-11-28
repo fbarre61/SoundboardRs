@@ -87,6 +87,8 @@ pub struct AppSettings {
     pub mic_content: MicContent,
     /// Dossiers repliés dans la liste.
     pub collapsed_folders: Vec<String>,
+    /// Recherche automatique d'une nouvelle version sur GitHub (au démarrage puis toutes les 12 h).
+    pub check_updates: bool,
 }
 
 impl Default for AppSettings {
@@ -107,6 +109,7 @@ impl Default for AppSettings {
             latency_ms: 20,
             mic_content: MicContent::SoundsAndVoice,
             collapsed_folders: Vec::new(),
+            check_updates: true,
         }
     }
 }

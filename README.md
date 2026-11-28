@@ -7,6 +7,8 @@ Portage en Rust de la soundboard C# (sans la reconnaissance vocale pour l'instan
 - Modes de lecture Bascule / Parallèle / Maintien (global ou par son), volume par son
 - Raccourcis clavier globaux (actifs sans le focus) et raccourci « Stop All »
 - Sortie casque + injection des sons dans le micro pour Discord / TeamSpeak
+- Recherche des nouvelles versions sur GitHub au démarrage puis toutes les 12 h (bandeau dans la
+  fenêtre ; désactivable dans les paramètres)
 - Configuration dans `~/.soundboard/config.rs.json` ; la config de la version C# (`config.net.json`)
   est importée au premier lancement, sans être modifiée
 

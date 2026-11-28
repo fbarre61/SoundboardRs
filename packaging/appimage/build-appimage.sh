@@ -34,9 +34,12 @@ appdir="$work/Soundboard.AppDir"
 install -Dm755 "$binary" "$appdir/usr/bin/soundboard-rs"
 install -Dm644 "$root/packaging/linux/$appid.desktop" -t "$appdir/usr/share/applications/"
 install -Dm644 "$root/packaging/linux/$appid.svg" -t "$appdir/usr/share/icons/hicolor/scalable/apps/"
-# appimagetool attend le .desktop et l'icône à la racine de l'AppDir.
-cp "$root/packaging/linux/$appid.desktop" "$root/packaging/linux/$appid.svg" "$appdir/"
-ln -s "$appid.svg" "$appdir/.DirIcon"
+# appimagetool attend le .desktop et l'icône à la racine de l'AppDir. L'icône racine doit
+# être un PNG (.DirIcon, lu par les gestionnaires de fichiers) : appimagetool crée .DirIcon
+# à partir de ce PNG.
+cp "$root/packaging/linux/$appid.desktop" "$appdir/"
+rsvg-convert -w 256 -h 256 "$root/packaging/linux/$appid.svg" -o "$appdir/$appid.png"
+install -Dm644 "$appdir/$appid.png" -t "$appdir/usr/share/icons/hicolor/256x256/apps/"
 
 cat > "$appdir/AppRun" <<'EOF'
 #!/bin/sh

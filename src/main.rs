@@ -9,6 +9,7 @@ mod model;
 #[cfg(target_os = "linux")]
 mod runtime;
 mod ui;
+mod update;
 
 use eframe::egui;
 

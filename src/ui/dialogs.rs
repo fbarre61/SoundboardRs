@@ -9,6 +9,7 @@ use super::{SoundboardApp, first_line, injection_status};
 use crate::audio::{self, DeviceInfo, DeviceLists};
 use crate::hotkeys::{self, keys};
 use crate::model::{PlayOptions, Sound};
+use crate::update;
 
 const ACCENT: Color32 = Color32::from_rgb(30, 144, 255);
 
@@ -42,6 +43,7 @@ pub struct SettingsDraft {
     local_pct: f32,
     latency: u32,
     dark: bool,
+    check_updates: bool,
     gain_on_open: f32,
     local_on_open: f32,
 }
@@ -290,6 +292,7 @@ impl SoundboardApp {
             local_pct: (s.master_volume * 100.0).round(),
             latency: s.latency_ms.clamp(5, 100),
             dark: s.dark_theme,
+            check_updates: s.check_updates,
             gain_on_open: s.injection_sound_gain,
             local_on_open: s.master_volume,
         };
@@ -515,6 +518,10 @@ impl SoundboardApp {
         ui.add_space(8.0);
         ui.checkbox(&mut d.dark, "Thème sombre");
 
+        ui.add_space(8.0);
+        ui.separator();
+        self.update_section(ui, d);
+
         ui.add_space(12.0);
         let (mut ok, mut cancel) = (false, esc);
         ui.horizontal(|ui| {
@@ -537,6 +544,35 @@ impl SoundboardApp {
         false
     }
 
+    /// Version installée, recherche automatique et recherche manuelle.
+    fn update_section(&mut self, ui: &mut Ui, d: &mut SettingsDraft) {
+        ui.horizontal(|ui| {
+            ui.label(format!("Version {}", update::CURRENT));
+            if ui.add_enabled(self.update_rx.is_none(), egui::Button::new("Rechercher les mises à jour")).clicked() {
+                self.start_update_check(ui.ctx());
+            }
+            if self.update_rx.is_some() {
+                ui.spinner();
+                ui.label("Recherche…");
+                return;
+            }
+            match &self.update_state {
+                update::State::Idle => {}
+                update::State::UpToDate => {
+                    ui.label(RichText::new("✔ À jour").color(egui::Color32::from_rgb(80, 180, 100)));
+                }
+                update::State::Available(r) => {
+                    ui.hyperlink_to(RichText::new(format!("Version {} disponible", r.version)).strong(), &r.url);
+                }
+                update::State::Failed(e) => {
+                    ui.label(RichText::new("Échec de la recherche").color(egui::Color32::from_rgb(220, 120, 80)))
+                        .on_hover_text(e.as_str());
+                }
+            }
+        });
+        ui.checkbox(&mut d.check_updates, "Rechercher automatiquement les mises à jour (GitHub)");
+    }
+
     fn apply_settings(&mut self, d: &SettingsDraft) {
         let output_changed = d.output != self.settings.output_device_name || d.latency != self.settings.latency_ms;
         let s = &mut self.settings;
@@ -549,6 +585,7 @@ impl SoundboardApp {
         s.stop_all_key_code = d.stop_key;
         s.stop_all_modifiers = d.stop_mods;
         s.dark_theme = d.dark;
+        s.check_updates = d.check_updates;
         s.mixing_engine_enabled = d.inject;
 
         self.engine.set_master_volume(self.settings.master_volume);
