@@ -183,8 +183,7 @@ impl SoundboardApp {
                 let (ok, cancel) = ok_cancel(ui);
                 if ok && !name.trim().is_empty() {
                     let folder = name.trim().to_string();
-                    let files = Self::pick_files(&format!("Ajouter des sons dans \"{folder}\""));
-                    self.add_sounds(files, &folder);
+                    self.pick_files(&format!("Ajouter des sons dans \"{folder}\""), &folder);
                 }
                 close = ok || cancel;
             }),

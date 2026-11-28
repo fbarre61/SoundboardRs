@@ -54,6 +54,12 @@ pub struct SoundboardApp {
     hotkeys_ok: bool,
     applied_dark: Option<bool>,
     injection: Option<InjectionInfo>,
+    #[cfg(target_os = "linux")]
+    ctx: egui::Context,
+    #[cfg(target_os = "linux")]
+    picked_tx: Sender<Picked>,
+    #[cfg(target_os = "linux")]
+    picked_rx: Receiver<Picked>,
 }
 
 impl SoundboardApp {
@@ -117,6 +123,8 @@ impl SoundboardApp {
             status = format!("Sortie casque indisponible : {}", first_line(e));
         }
 
+        #[cfg(target_os = "linux")]
+        let (picked_tx, picked_rx) = mpsc::channel();
         let mut app = Self {
             settings,
             library,
@@ -133,6 +141,12 @@ impl SoundboardApp {
             hotkeys_ok,
             applied_dark: None,
             injection,
+            #[cfg(target_os = "linux")]
+            ctx: cc.egui_ctx.clone(),
+            #[cfg(target_os = "linux")]
+            picked_tx,
+            #[cfg(target_os = "linux")]
+            picked_rx,
         };
         app.sync_hotkeys();
         if loaded.imported {
@@ -190,13 +204,52 @@ impl SoundboardApp {
         }
     }
 
-    fn pick_files(title: &str) -> Vec<PathBuf> {
-        rfd::FileDialog::new()
+    /// Ouvre le sélecteur de fichiers ; les sons choisis sont ajoutés à `folder`.
+    #[cfg(not(target_os = "linux"))]
+    fn pick_files(&mut self, title: &str, folder: &str) {
+        let files = rfd::FileDialog::new()
             .set_title(title)
             .add_filter(AUDIO_FILTER, &decoder::AUDIO_EXTENSIONS)
             .pick_files()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.add_sounds(files, folder);
     }
+
+    /// Sous Linux : portail XDG FileChooser (dialogue natif de KDE), sans bloquer la fenêtre.
+    /// Le résultat arrive par `picked_rx`.
+    #[cfg(target_os = "linux")]
+    fn pick_files(&mut self, title: &str, folder: &str) {
+        let tx = self.picked_tx.clone();
+        let ctx = self.ctx.clone();
+        let (title, folder) = (title.to_string(), folder.to_string());
+        crate::runtime::get().spawn(async move {
+            let result = portal_pick_files(&title).await;
+            let _ = tx.send((result, folder));
+            ctx.request_repaint();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_picked(&mut self) {
+        while let Ok((result, folder)) = self.picked_rx.try_recv() {
+            match result {
+                Ok(files) => self.add_sounds(files, &folder),
+                Err(e) => {
+                    crate::applog::write(&format!("Sélecteur de fichiers (portail XDG) : {e}"));
+                    self.message(
+                        "Sélecteur de fichiers",
+                        format!(
+                            "Impossible d'ouvrir le sélecteur de fichiers :\n{e}\n\n\
+                             Vérifiez que xdg-desktop-portal-kde est installé."
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn poll_picked(&mut self) {}
 
     fn poll_loads(&mut self) {
         while let Ok((id, result)) = self.load_rx.try_recv() {
@@ -350,8 +403,7 @@ impl SoundboardApp {
                 self.engine.stop_all();
             }
             if ui.button("+ Ajouter son...").clicked() {
-                let files = Self::pick_files("Ajouter des sons");
-                self.add_sounds(files, "");
+                self.pick_files("Ajouter des sons", "");
             }
             if ui.button("🗀 Nouveau dossier").clicked() {
                 self.open_dialog(Dialog::NewFolder { name: String::new() });
@@ -529,6 +581,7 @@ impl eframe::App for SoundboardApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_theme(ctx);
         self.poll_loads();
+        self.poll_picked();
         self.handle_os_drops(ctx);
         self.track_window(ctx);
         self.drop_targets.clear();
@@ -608,4 +661,33 @@ fn spawn_loaders(engine: Arc<AudioEngine>, ctx: egui::Context) -> (Sender<(Strin
             .expect("création d'un thread de chargement");
     }
     (job_tx, res_rx)
+}
+
+/// Résultat du sélecteur de fichiers (Linux) : fichiers choisis et dossier de destination.
+#[cfg(target_os = "linux")]
+type Picked = (Result<Vec<PathBuf>, String>, String);
+
+#[cfg(target_os = "linux")]
+async fn portal_pick_files(title: &str) -> Result<Vec<PathBuf>, String> {
+    use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
+    use ashpd::desktop::ResponseError;
+
+    // Les motifs du portail sont sensibles à la casse : minuscules et majuscules.
+    let filter = decoder::AUDIO_EXTENSIONS.iter().fold(FileFilter::new(AUDIO_FILTER), |f, ext| {
+        f.glob(&format!("*.{ext}")).glob(&format!("*.{}", ext.to_uppercase()))
+    });
+    let request = SelectedFiles::open_file()
+        .title(title)
+        .multiple(true)
+        .modal(true)
+        .filter(filter)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    match request.response() {
+        Ok(files) => Ok(files.uris().iter().filter_map(|u| u.to_file_path().ok()).collect()),
+        // Fenêtre fermée sans choisir de fichier.
+        Err(ashpd::Error::Response(ResponseError::Cancelled)) => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    }
 }

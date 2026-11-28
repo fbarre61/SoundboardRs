@@ -18,18 +18,13 @@ static TX: OnceLock<UnboundedSender<Vec<PortalShortcut>>> = OnceLock::new();
 pub fn start() -> Result<(), String> {
     let (tx, rx) = unbounded_channel();
     let _ = TX.set(tx);
-    std::thread::Builder::new()
-        .name("portal".into())
-        .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => rt,
-                Err(e) => return applog::write(&format!("Runtime du portail : {e}")),
-            };
-            if let Err(e) = rt.block_on(run(rx)) {
-                applog::write(&format!("Raccourcis globaux (portail XDG) indisponibles : {e}"));
-            }
-        })
-        .map_err(|e| e.to_string())?;
+    // Runtime partagé : la connexion D-Bus d'ashpd (unique pour le processus) reste vivante même
+    // si les raccourcis globaux échouent, pour les dialogues de fichiers.
+    crate::runtime::get().spawn(async move {
+        if let Err(e) = run(rx).await {
+            applog::write(&format!("Raccourcis globaux (portail XDG) indisponibles : {e}"));
+        }
+    });
     Ok(())
 }
 

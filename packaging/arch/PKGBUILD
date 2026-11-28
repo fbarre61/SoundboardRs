@@ -22,6 +22,10 @@ depends=(
   'libglvnd'          # OpenGL / EGL (rendu de la fenêtre)
   'libpulse'          # pacat / pactl (lecture et micro virtuel)
   'libxkbcommon'
+  'libx11'            # fenêtre X11 via XWayland (glisser-déposer de fichiers)
+  'libxcursor'
+  'libxi'
+  'libxrandr'
   'pipewire-pulse'
   'wayland'
   'xdg-desktop-portal' # raccourcis globaux et dialogues de fichiers
@@ -29,9 +33,7 @@ depends=(
 optdepends=(
   'xdg-desktop-portal-kde: raccourcis globaux et sélecteur de fichiers sous KDE Plasma'
   'xdg-desktop-portal-gnome: raccourcis globaux (GNOME 48+) et sélecteur de fichiers'
-  'libx11: session X11'
-  'libxcursor: session X11'
-  'libxi: session X11'
+  'xorg-xwayland: glisser-déposer de fichiers sous Wayland (installé avec Plasma)'
 )
 makedepends=('cargo' 'git')
 provides=('soundboard-rs')

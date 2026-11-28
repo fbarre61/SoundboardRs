@@ -43,6 +43,10 @@ Particularités Linux :
 - **Micro pour Discord** : en activant l'injection, l'application crée un micro virtuel PipeWire
   **« Soundboard Micro »** (votre voix + les sons) ; choisissez-le comme micro dans Discord.
   Il est retiré à la fermeture de l'application.
+- **Fenêtre** : affichée via XWayland, car winit ne reçoit pas les fichiers glissés sous Wayland
+  natif. `SOUNDBOARD_WAYLAND=1 soundboard-rs` force Wayland (plus net en mise à l'échelle
+  fractionnaire, mais sans glisser-déposer depuis l'explorateur).
+- **Ajout de sons** : sélecteur de fichiers natif via le portail XDG (`xdg-desktop-portal-kde`).
 - La sortie casque et le micro réel se choisissent parmi les périphériques PipeWire.
 
 ## Développement
