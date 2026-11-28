@@ -12,14 +12,18 @@
 //!   ```
 //!
 //!   Discord / TeamSpeak n'a plus qu'à utiliser « Soundboard Micro » comme microphone.
+//!   Toutes les 2 s, les flux internes sont remis sur leurs périphériques si le bureau les a
+//!   déplacés (KDE le fait quand on change le micro par défaut).
 
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+use serde_json::Value;
 
 use super::mixer::Mixer;
 use super::{Command, DeviceInfo, DeviceLists, InjectionInfo, RATE};
@@ -30,6 +34,8 @@ const MIC_SOURCE: &str = "soundboard_mic";
 const MIC_LABEL: &str = "Soundboard Micro";
 /// Tout ce que l'application crée dans PipeWire porte ce préfixe.
 const PREFIX: &str = "soundboard_";
+/// Fréquence de vérification du routage du micro virtuel.
+const WATCH_PERIOD: Duration = Duration::from_secs(2);
 
 pub fn run(rx: Receiver<Command>, local: Arc<Mixer>) {
     // Un arrêt brutal précédent a pu laisser un micro virtuel orphelin.
@@ -38,7 +44,17 @@ pub fn run(rx: Receiver<Command>, local: Arc<Mixer>) {
     let mut local_out: Option<PacatStream> = None;
     let mut injection: Option<(VirtualMic, PacatStream)> = None;
 
-    for cmd in rx {
+    loop {
+        let cmd = match rx.recv_timeout(WATCH_PERIOD) {
+            Ok(cmd) => cmd,
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some((vm, sounds)) = &injection {
+                    vm.keep_routes(sounds.pid(), false);
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
         match cmd {
             Command::ListDevices(reply) => {
                 let _ = reply.send(list_devices());
@@ -57,9 +73,11 @@ pub fn run(rx: Receiver<Command>, local: Arc<Mixer>) {
                 let voice = voice.load(Ordering::Relaxed);
                 let result = VirtualMic::create(&mic, latency_ms, voice).and_then(|vm| {
                     let out = PacatStream::start(MIX_SINK, latency_ms, sounds, "Sons (micro)")?;
+                    vm.keep_routes(out.pid(), true);
+                    let mic_name = source_label(&vm.mic);
                     injection = Some((vm, out));
                     Ok(InjectionInfo {
-                        mic_name: if mic.is_empty() { "micro par défaut".into() } else { mic.clone() },
+                        mic_name,
                         virtual_mic: MIC_LABEL.into(),
                         // Boucle micro + tampon de pacat + période PipeWire.
                         estimated_latency_ms: latency_ms * 2 + 10,
@@ -102,6 +120,53 @@ fn pactl(args: &[&str]) -> Result<String, String> {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         Err(format!("pactl {} : {err}", args.first().copied().unwrap_or_default()))
     }
+}
+
+/// `pactl --format=json list <kind>` (liste vide en cas d'erreur).
+fn json_list(kind: &str) -> Vec<Value> {
+    pactl(&["--format=json", "list", kind])
+        .ok()
+        .and_then(|json| serde_json::from_str::<Value>(&json).ok())
+        .and_then(|v| match v {
+            Value::Array(items) => Some(items),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Nombre JSON, éventuellement écrit comme une chaîne selon la version de pactl.
+fn num(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str()?.parse().ok())
+}
+
+/// Numéro du périphérique `name` dans une liste `json_list("sinks" | "sources")`.
+fn index_of(items: &[Value], name: &str) -> Option<u64> {
+    items.iter().find(|i| i.get("name").and_then(|n| n.as_str()) == Some(name)).and_then(|i| num(i.get("index")?))
+}
+
+fn move_stream(action: &str, stream: &Value, target: &str) {
+    let Some(index) = stream.get("index").and_then(num) else { return };
+    match pactl(&[action, &index.to_string(), target]) {
+        Ok(_) => applog::write(&format!("Micro virtuel : flux n° {index} remis sur {target}")),
+        Err(e) => applog::write(&format!("Micro virtuel : impossible de remettre le flux n° {index} sur {target} : {e}")),
+    }
+}
+
+/// Micro réel à boucler dans le micro virtuel. Jamais le nôtre : la boucle s'écouterait elle-même.
+fn resolve_mic(mic: &str) -> Result<String, String> {
+    if !mic.is_empty() && !mic.starts_with(PREFIX) {
+        return Ok(mic.to_string());
+    }
+    let default = pactl(&["get-default-source"]).unwrap_or_default().trim().to_string();
+    if !default.is_empty() && !default.starts_with(PREFIX) && !default.ends_with(".monitor") {
+        return Ok(default);
+    }
+    list_nodes("sources").into_iter().next().map(|d| d.id).ok_or_else(|| "Aucun micro trouvé.".to_string())
+}
+
+/// Nom lisible d'une source (sinon son identifiant).
+fn source_label(name: &str) -> String {
+    list_nodes("sources").into_iter().find(|d| d.id == name).map(|d| d.label).unwrap_or_else(|| name.to_string())
 }
 
 /// Charge un module PipeWire et renvoie son numéro.
@@ -153,7 +218,8 @@ struct VirtualMic {
 
 impl VirtualMic {
     fn create(mic: &str, latency_ms: u32, voice: bool) -> Result<Self, String> {
-        let mut vm = VirtualMic { modules: Vec::new(), loopback: None, mic: mic.to_string(), latency_ms };
+        let mic = resolve_mic(mic)?;
+        let mut vm = VirtualMic { modules: Vec::new(), loopback: None, mic, latency_ms };
         // En cas d'erreur, `vm` est détruit et les modules déjà chargés sont retirés.
         vm.modules.push(load_module(&[
             "module-null-sink",
@@ -176,10 +242,9 @@ impl VirtualMic {
     fn set_voice(&mut self, on: bool) -> Result<(), String> {
         match (on, self.loopback.take()) {
             (true, None) => {
-                let source = if self.mic.is_empty() { "@DEFAULT_SOURCE@" } else { self.mic.as_str() };
                 self.loopback = Some(load_module(&[
                     "module-loopback",
-                    &format!("source={source}"),
+                    &format!("source={}", self.mic),
                     &format!("sink={MIX_SINK}"),
                     &format!("latency_msec={}", self.latency_ms),
                     "source_dont_move=true",
@@ -195,6 +260,58 @@ impl VirtualMic {
             (_, current) => self.loopback = current,
         }
         Ok(())
+    }
+
+    /// Remet les flux internes du micro virtuel sur leurs périphériques. KDE, quand on change le
+    /// micro ou la sortie par défaut, déplace *tous* les flux, y compris les nôtres : choisir
+    /// « Soundboard Micro » comme micro par défaut faisait lire à la boucle sa propre sortie
+    /// (grésillement, plus de voix).
+    fn keep_routes(&self, sounds_pid: u32, verbose: bool) {
+        let module_id = |m: &String| m.parse::<u64>().ok();
+        let loopback = self.loopback.as_ref().and_then(module_id);
+        let remap = self.modules.get(1).and_then(module_id);
+        let owner = |item: &Value| item.get("owner_module").and_then(num);
+        let monitor = format!("{MIX_SINK}.monitor");
+
+        // Entrées : la boucle lit le vrai micro, le micro virtuel lit le mixeur.
+        let sources = json_list("sources");
+        let mut found = (false, false, false);
+        for so in json_list("source-outputs") {
+            let want = match owner(&so) {
+                Some(m) if Some(m) == loopback => {
+                    found.0 = true;
+                    self.mic.as_str()
+                }
+                Some(m) if Some(m) == remap => {
+                    found.1 = true;
+                    monitor.as_str()
+                }
+                _ => continue,
+            };
+            if so.get("source").and_then(num) != index_of(&sources, want) {
+                move_stream("move-source-output", &so, want);
+            }
+        }
+
+        // Sorties : la boucle micro et les sons vont dans le mixeur.
+        let mix = index_of(&json_list("sinks"), MIX_SINK);
+        let pid = sounds_pid.to_string();
+        for si in json_list("sink-inputs") {
+            let is_loopback = loopback.is_some() && owner(&si) == loopback;
+            let is_sounds = si.pointer("/properties/application.process.id").and_then(|v| v.as_str()) == Some(pid.as_str());
+            found.2 |= is_sounds;
+            if (is_loopback || is_sounds) && si.get("sink").and_then(num) != mix {
+                move_stream("move-sink-input", &si, MIX_SINK);
+            }
+        }
+        if verbose {
+            applog::write(&format!(
+                "Micro virtuel : boucle micro {}, micro virtuel {}, sons {}",
+                if loopback.is_none() { "désactivée" } else if found.0 { "surveillée" } else { "introuvable" },
+                if found.1 { "surveillé" } else { "introuvable" },
+                if found.2 { "surveillés" } else { "introuvables" },
+            ));
+        }
     }
 
     /// Retire les modules d'une exécution précédente qui n'a pas pu nettoyer.
@@ -229,6 +346,10 @@ struct PacatStream {
 }
 
 impl PacatStream {
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// `device` vide = sortie par défaut.
     fn start(device: &str, latency_ms: u32, mixer: Arc<Mixer>, stream_name: &str) -> Result<Self, String> {
         let mut cmd = Process::new("pacat");
