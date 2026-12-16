@@ -8,7 +8,7 @@ use eframe::egui::{self, Align2, Color32, Key, Rect, RichText, Sense, Stroke, Ui
 use super::{SoundboardApp, first_line, injection_status};
 use crate::audio::{self, DeviceInfo, DeviceLists};
 use crate::hotkeys::{self, keys};
-use crate::model::{PlayOptions, Sound};
+use crate::model::{MIC_GAIN_REF, PlayOptions, Sound};
 use crate::update;
 
 const ACCENT: Color32 = Color32::from_rgb(30, 144, 255);
@@ -44,6 +44,10 @@ pub struct SettingsDraft {
     latency: u32,
     dark: bool,
     check_updates: bool,
+    normalize: bool,
+    agc: bool,
+    mic_pct: f32,
+    mic_on_open: f32,
     gain_on_open: f32,
     local_on_open: f32,
 }
@@ -258,7 +262,7 @@ impl SoundboardApp {
                     self.engine.stop(&d.id);
                 } else {
                     let opts = PlayOptions { start_ms: d.start_ms, end_ms: d.end_ms, ..self.preview_options(&d.id) };
-                    self.engine.play(&d.id, &opts);
+                    self.engine.preview(&d.id, &opts);
                     d.previewing = true;
                 }
             }
@@ -293,6 +297,10 @@ impl SoundboardApp {
             latency: s.latency_ms.clamp(5, 100),
             dark: s.dark_theme,
             check_updates: s.check_updates,
+            normalize: s.normalize_sounds,
+            agc: s.mic_agc,
+            mic_pct: (s.mic_volume / MIC_GAIN_REF * 100.0).round(),
+            mic_on_open: s.mic_volume,
             gain_on_open: s.injection_sound_gain,
             local_on_open: s.master_volume,
         };
@@ -497,6 +505,12 @@ impl SoundboardApp {
             }
             ui.end_row();
 
+            ui.label("Volume du microphone :");
+            if ui.add(egui::Slider::new(&mut d.mic_pct, 0.0..=200.0).step_by(1.0).suffix("%")).changed() {
+                self.engine.set_mic_volume(d.mic_pct / 100.0 * MIC_GAIN_REF);
+            }
+            ui.end_row();
+
             ui.label("Volume sons (sortie casque) :");
             if ui.add(egui::Slider::new(&mut d.local_pct, 0.0..=100.0).step_by(1.0).suffix("%")).changed() {
                 self.engine.set_master_volume(d.local_pct / 100.0);
@@ -517,6 +531,10 @@ impl SoundboardApp {
 
         ui.add_space(8.0);
         ui.checkbox(&mut d.dark, "Thème sombre");
+        ui.checkbox(&mut d.normalize, "Normaliser le volume des sons")
+            .on_hover_text("Ramène chaque son au même niveau perçu (sans modifier le fichier).");
+        ui.checkbox(&mut d.agc, "Contrôle automatique du gain du micro")
+            .on_hover_text("Stabilise le niveau de votre voix dans le micro virtuel.");
 
         ui.add_space(8.0);
         ui.separator();
@@ -534,6 +552,7 @@ impl SoundboardApp {
             hotkeys::cancel_capture();
             self.engine.set_injection_gain(d.gain_on_open);
             self.engine.set_master_volume(d.local_on_open);
+            self.engine.set_mic_volume(d.mic_on_open);
             return true;
         }
         if ok {
@@ -586,7 +605,13 @@ impl SoundboardApp {
         s.stop_all_modifiers = d.stop_mods;
         s.dark_theme = d.dark;
         s.check_updates = d.check_updates;
+        s.normalize_sounds = d.normalize;
+        s.mic_agc = d.agc;
+        s.mic_volume = d.mic_pct / 100.0 * MIC_GAIN_REF;
         s.mixing_engine_enabled = d.inject;
+        self.engine.set_normalize(d.normalize);
+        self.engine.set_mic_agc(d.agc);
+        self.engine.set_mic_volume(d.mic_pct / 100.0 * MIC_GAIN_REF);
 
         self.engine.set_master_volume(self.settings.master_volume);
         if output_changed {

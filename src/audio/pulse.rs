@@ -3,12 +3,14 @@
 //! - Chaque sortie est un processus `pacat` qui lit du PCM float mono 48 kHz sur son entrée
 //!   standard. Un thread y écrit le mixage en continu ; le tampon du tube est réduit à 4 Kio
 //!   pour garder une latence faible.
-//! - L'injection crée un micro virtuel « Soundboard Micro » avec `pactl` :
+//! - L'injection crée un micro virtuel « Soundboard Micro » avec `pactl`. Comme sous Windows, la
+//!   voix traverse l'application (pour l'AGC) : un `pacat --record` lit le micro réel, puis la
+//!   voix et les sons sont mélangés par [`InjectionSource`] et écrits dans le mixeur :
 //!
 //!   ```text
-//!   micro réel ──(module-loopback)──┐
-//!                                   ├──► soundboard_mix (null-sink) ──.monitor──► Soundboard Micro
-//!   sons (pacat) ───────────────────┘                                  (module-remap-source)
+//!   micro réel ──(pacat --record)──► app (AGC + sons) ──(pacat)──► soundboard_mix (null-sink)
+//!                                                                        │ .monitor
+//!                                                              Soundboard Micro (module-remap-source)
 //!   ```
 //!
 //!   Discord / TeamSpeak n'a plus qu'à utiliser « Soundboard Micro » comme microphone.
@@ -25,9 +27,27 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use super::agc::{Agc, Limiter};
+use super::injection::{InjectionSource, MicQueue};
 use super::mixer::Mixer;
+use super::resample::MonoSource;
 use super::{Command, DeviceInfo, DeviceLists, InjectionInfo, RATE};
 use crate::applog;
+
+struct MixerSource(Arc<Mixer>);
+
+impl MonoSource for MixerSource {
+    fn fill(&mut self, out: &mut [f32]) {
+        self.0.read(out);
+    }
+}
+
+/// Micro virtuel, flux des sons et flux de capture du micro réel.
+struct Injection {
+    vm: VirtualMic,
+    sounds: PacatStream,
+    mic: PacatRecord,
+}
 
 const MIX_SINK: &str = "soundboard_mix";
 const MIC_SOURCE: &str = "soundboard_mic";
@@ -42,14 +62,14 @@ pub fn run(rx: Receiver<Command>, local: Arc<Mixer>) {
     VirtualMic::remove_stale();
 
     let mut local_out: Option<PacatStream> = None;
-    let mut injection: Option<(VirtualMic, PacatStream)> = None;
+    let mut injection: Option<Injection> = None;
 
     loop {
         let cmd = match rx.recv_timeout(WATCH_PERIOD) {
             Ok(cmd) => cmd,
             Err(RecvTimeoutError::Timeout) => {
-                if let Some((vm, sounds)) = &injection {
-                    vm.keep_routes(sounds.pid(), false);
+                if let Some(i) = &injection {
+                    i.vm.keep_routes(i.sounds.pid(), i.mic.pid(), false);
                 }
                 continue;
             }
@@ -62,35 +82,40 @@ pub fn run(rx: Receiver<Command>, local: Arc<Mixer>) {
             Command::StartLocal { device, latency_ms, reply } => {
                 local_out = None;
                 let label = if device.is_empty() { "Sortie par défaut".to_string() } else { device.clone() };
-                let result = PacatStream::start(&device, latency_ms, local.clone(), "Sons").map(|s| {
+                let result = PacatStream::start(&device, latency_ms, Box::new(MixerSource(local.clone())), "Sons").map(|s| {
                     local_out = Some(s);
                     label
                 });
                 let _ = reply.send(result);
             }
-            Command::StartInjection { mic, cable: _, latency_ms, sounds, voice, reply } => {
+            Command::StartInjection { mic, cable: _, latency_ms, sounds, voice, agc, mic_gain, reply } => {
                 injection = None;
-                let voice = voice.load(Ordering::Relaxed);
-                let result = VirtualMic::create(&mic, latency_ms, voice).and_then(|vm| {
-                    let out = PacatStream::start(MIX_SINK, latency_ms, sounds, "Sons (micro)")?;
-                    vm.keep_routes(out.pid(), true);
+                let result = VirtualMic::create(&mic).and_then(|vm| {
+                    let queue = MicQueue::new(latency_ms);
+                    queue.spawn_monitor();
+                    let record = PacatRecord::start(&vm.mic, latency_ms, queue.clone())?;
+                    let source = InjectionSource {
+                        mic: queue,
+                        sounds,
+                        voice,
+                        agc_on: agc,
+                        mic_gain,
+                        agc: Agc::default(),
+                        limiter: Limiter::default(),
+                        scratch: Vec::new(),
+                    };
+                    let out = PacatStream::start(MIX_SINK, latency_ms, Box::new(source), "Sons (micro)")?;
+                    vm.keep_routes(out.pid(), record.pid(), true);
                     let mic_name = source_label(&vm.mic);
-                    injection = Some((vm, out));
+                    injection = Some(Injection { vm, sounds: out, mic: record });
                     Ok(InjectionInfo {
                         mic_name,
                         virtual_mic: MIC_LABEL.into(),
-                        // Boucle micro + tampon de pacat + période PipeWire.
-                        estimated_latency_ms: latency_ms * 2 + 10,
+                        // Capture + tampon de pacat + réserve anti-gigue moyenne (~1,5 tampon) + période PipeWire.
+                        estimated_latency_ms: latency_ms * 7 / 2 + 15,
                     })
                 });
                 let _ = reply.send(result);
-            }
-            Command::SetVoice(on) => {
-                if let Some((vm, _)) = injection.as_mut()
-                    && let Err(e) = vm.set_voice(on)
-                {
-                    applog::write(&format!("Micro virtuel : impossible de {} la voix : {e}", if on { "rétablir" } else { "couper" }));
-                }
             }
             Command::StopInjection(reply) => {
                 injection = None;
@@ -210,16 +235,14 @@ fn list_devices() -> DeviceLists {
 struct VirtualMic {
     /// Mixeur et micro virtuel, dans l'ordre de chargement.
     modules: Vec<String>,
-    /// Boucle micro réel → mixeur : chargée seulement quand la voix est transmise.
-    loopback: Option<String>,
+    /// Micro réel capturé par l'application. Jamais le nôtre : la capture s'écouterait elle-même.
     mic: String,
-    latency_ms: u32,
 }
 
 impl VirtualMic {
-    fn create(mic: &str, latency_ms: u32, voice: bool) -> Result<Self, String> {
+    fn create(mic: &str) -> Result<Self, String> {
         let mic = resolve_mic(mic)?;
-        let mut vm = VirtualMic { modules: Vec::new(), loopback: None, mic, latency_ms };
+        let mut vm = VirtualMic { modules: Vec::new(), mic };
         // En cas d'erreur, `vm` est détruit et les modules déjà chargés sont retirés.
         vm.modules.push(load_module(&[
             "module-null-sink",
@@ -234,80 +257,53 @@ impl VirtualMic {
             &format!("source_name={MIC_SOURCE}"),
             &format!("source_properties=device.description=\"{MIC_LABEL}\""),
         ])?);
-        vm.set_voice(voice)?;
         Ok(vm)
-    }
-
-    /// Transmet (ou coupe) la voix du micro réel dans le micro virtuel.
-    fn set_voice(&mut self, on: bool) -> Result<(), String> {
-        match (on, self.loopback.take()) {
-            (true, None) => {
-                self.loopback = Some(load_module(&[
-                    "module-loopback",
-                    &format!("source={}", self.mic),
-                    &format!("sink={MIX_SINK}"),
-                    &format!("latency_msec={}", self.latency_ms),
-                    "source_dont_move=true",
-                    "sink_dont_move=true",
-                ])?);
-            }
-            (false, Some(id)) => {
-                if let Err(e) = pactl(&["unload-module", &id]) {
-                    self.loopback = Some(id);
-                    return Err(e);
-                }
-            }
-            (_, current) => self.loopback = current,
-        }
-        Ok(())
     }
 
     /// Remet les flux internes du micro virtuel sur leurs périphériques. KDE, quand on change le
     /// micro ou la sortie par défaut, déplace *tous* les flux, y compris les nôtres : choisir
-    /// « Soundboard Micro » comme micro par défaut faisait lire à la boucle sa propre sortie
+    /// « Soundboard Micro » comme micro par défaut faisait lire à la capture sa propre sortie
     /// (grésillement, plus de voix).
-    fn keep_routes(&self, sounds_pid: u32, verbose: bool) {
-        let module_id = |m: &String| m.parse::<u64>().ok();
-        let loopback = self.loopback.as_ref().and_then(module_id);
-        let remap = self.modules.get(1).and_then(module_id);
+    fn keep_routes(&self, sounds_pid: u32, mic_pid: u32, verbose: bool) {
+        let remap = self.modules.get(1).and_then(|m| m.parse::<u64>().ok());
         let owner = |item: &Value| item.get("owner_module").and_then(num);
+        let pid_of = |item: &Value| item.pointer("/properties/application.process.id").and_then(|v| v.as_str()).map(str::to_owned);
+        let (sounds_pid, mic_pid) = (sounds_pid.to_string(), mic_pid.to_string());
         let monitor = format!("{MIX_SINK}.monitor");
 
-        // Entrées : la boucle lit le vrai micro, le micro virtuel lit le mixeur.
+        // Entrées : la capture lit le vrai micro, le micro virtuel lit le mixeur.
         let sources = json_list("sources");
         let mut found = (false, false, false);
         for so in json_list("source-outputs") {
-            let want = match owner(&so) {
-                Some(m) if Some(m) == loopback => {
-                    found.0 = true;
-                    self.mic.as_str()
-                }
-                Some(m) if Some(m) == remap => {
-                    found.1 = true;
-                    monitor.as_str()
-                }
-                _ => continue,
+            let want = if pid_of(&so).as_deref() == Some(mic_pid.as_str()) {
+                found.0 = true;
+                self.mic.as_str()
+            } else if remap.is_some() && owner(&so) == remap {
+                found.1 = true;
+                monitor.as_str()
+            } else {
+                continue;
             };
             if so.get("source").and_then(num) != index_of(&sources, want) {
                 move_stream("move-source-output", &so, want);
             }
         }
 
-        // Sorties : la boucle micro et les sons vont dans le mixeur.
+        // Sorties : les sons (voix comprise) vont dans le mixeur.
         let mix = index_of(&json_list("sinks"), MIX_SINK);
-        let pid = sounds_pid.to_string();
         for si in json_list("sink-inputs") {
-            let is_loopback = loopback.is_some() && owner(&si) == loopback;
-            let is_sounds = si.pointer("/properties/application.process.id").and_then(|v| v.as_str()) == Some(pid.as_str());
-            found.2 |= is_sounds;
-            if (is_loopback || is_sounds) && si.get("sink").and_then(num) != mix {
+            if pid_of(&si).as_deref() != Some(sounds_pid.as_str()) {
+                continue;
+            }
+            found.2 = true;
+            if si.get("sink").and_then(num) != mix {
                 move_stream("move-sink-input", &si, MIX_SINK);
             }
         }
         if verbose {
             applog::write(&format!(
-                "Micro virtuel : boucle micro {}, micro virtuel {}, sons {}",
-                if loopback.is_none() { "désactivée" } else if found.0 { "surveillée" } else { "introuvable" },
+                "Micro virtuel : capture du micro {}, micro virtuel {}, sons {}",
+                if found.0 { "surveillée" } else { "introuvable" },
                 if found.1 { "surveillé" } else { "introuvable" },
                 if found.2 { "surveillés" } else { "introuvables" },
             ));
@@ -327,8 +323,8 @@ impl VirtualMic {
 
 impl Drop for VirtualMic {
     fn drop(&mut self) {
-        // Ordre inverse : la boucle micro, puis la source virtuelle, le mixeur en dernier.
-        for id in self.loopback.iter().chain(self.modules.iter().rev()) {
+        // Ordre inverse : la source virtuelle d'abord, le mixeur en dernier.
+        for id in self.modules.iter().rev() {
             if let Err(e) = pactl(&["unload-module", id]) {
                 applog::write(&format!("Impossible de retirer le module {id} : {e}"));
             }
@@ -338,7 +334,84 @@ impl Drop for VirtualMic {
 
 // ── pacat ───────────────────────────────────────────────────────────────────
 
-/// Un processus `pacat` alimenté en continu par un mixeur.
+/// Un processus `pacat --record` qui verse le micro réel dans une file.
+struct PacatRecord {
+    child: Child,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl PacatRecord {
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn start(device: &str, latency_ms: u32, queue: Arc<MicQueue>) -> Result<Self, String> {
+        let mut child = Process::new("pacat")
+            .args([
+                "--record",
+                "--raw",
+                "--format=float32le",
+                &format!("--rate={RATE}"),
+                "--channels=1",
+                &format!("--latency-msec={latency_ms}"),
+                "--client-name=Soundboard - Micro",
+                "--stream-name=Micro",
+                &format!("--device={device}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("pacat introuvable ({e}). Installez les paquets libpulse et pipewire-pulse."))?;
+        let mut stdout = child.stdout.take().ok_or("pacat : pas de sortie standard")?;
+
+        // pacat échoue tout de suite si le micro demandé n'existe pas.
+        std::thread::sleep(Duration::from_millis(150));
+        if let Ok(Some(status)) = child.try_wait() {
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = e.read_to_string(&mut err);
+            }
+            return Err(format!("pacat (micro) s'est arrêté ({status}) : {}", err.trim()));
+        }
+
+        let reader = std::thread::Builder::new()
+            .name("pacat-micro".into())
+            .spawn(move || {
+                let mut bytes = [0u8; 1024];
+                let mut samples = [0f32; 256];
+                let mut have = 0;
+                // Un échantillon fait 4 octets : un `read` peut couper au milieu de l'un d'eux.
+                while let Ok(n) = stdout.read(&mut bytes[have..]) {
+                    if n == 0 {
+                        break; // pacat arrêté
+                    }
+                    have += n;
+                    let whole = have / 4;
+                    for (s, c) in samples.iter_mut().zip(bytes.chunks_exact(4)).take(whole) {
+                        *s = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    }
+                    queue.push(&samples[..whole]);
+                    bytes.copy_within(whole * 4..have, 0);
+                    have -= whole * 4;
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self { child, reader: Some(reader) })
+    }
+}
+
+impl Drop for PacatRecord {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(r) = self.reader.take() {
+            let _ = r.join(); // la fermeture du tube termine la lecture
+        }
+    }
+}
+
+/// Un processus `pacat` alimenté en continu par une source.
 struct PacatStream {
     child: Child,
     stop: Arc<AtomicBool>,
@@ -351,7 +424,7 @@ impl PacatStream {
     }
 
     /// `device` vide = sortie par défaut.
-    fn start(device: &str, latency_ms: u32, mixer: Arc<Mixer>, stream_name: &str) -> Result<Self, String> {
+    fn start(device: &str, latency_ms: u32, source: Box<dyn MonoSource>, stream_name: &str) -> Result<Self, String> {
         let mut cmd = Process::new("pacat");
         cmd.args([
             "--playback",
@@ -395,7 +468,7 @@ impl PacatStream {
         let flag = stop.clone();
         let writer = std::thread::Builder::new()
             .name(format!("pacat-{stream_name}"))
-            .spawn(move || feed(stdin, mixer, flag))
+            .spawn(move || feed(stdin, source, flag))
             .map_err(|e| e.to_string())?;
         Ok(Self { child, stop, writer: Some(writer) })
     }
@@ -426,11 +499,11 @@ fn route_stream(pid: u32, sink: &str, stream_name: &str) {
 
 /// Écrit le mixage dans le tube ; l'écriture bloque quand pacat a assez de données, ce qui cale
 /// naturellement le rythme sur l'horloge de la carte son.
-fn feed(mut stdin: ChildStdin, mixer: Arc<Mixer>, stop: Arc<AtomicBool>) {
+fn feed(mut stdin: ChildStdin, mut source: Box<dyn MonoSource>, stop: Arc<AtomicBool>) {
     let mut samples = [0f32; 256];
     let mut bytes = [0u8; 256 * 4];
     while !stop.load(Ordering::Relaxed) {
-        mixer.read(&mut samples);
+        source.fill(&mut samples);
         for (chunk, s) in bytes.chunks_exact_mut(4).zip(samples) {
             chunk.copy_from_slice(&s.to_le_bytes());
         }

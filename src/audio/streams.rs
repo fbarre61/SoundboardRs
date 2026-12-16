@@ -5,15 +5,15 @@
 //!
 //! Le thread a son propre état COM, ce qui évite les conflits avec le glisser-déposer de la
 //! fenêtre (qui initialise COM en mode STA sur le thread d'interface).
-
-use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Device, FromSample, Host, SampleFormat, SizedSample, Stream, StreamConfig};
 
+use super::agc::{Agc, Limiter};
+use super::injection::{InjectionSource, MicQueue};
 use super::mixer::Mixer;
 use super::resample::{MonoSource, PullResampler, PushResampler};
 use super::{Command, DeviceInfo, DeviceLists, InjectionInfo, RATE};
@@ -46,16 +46,16 @@ pub fn run(rx: Receiver<Command>, local: Arc<Mixer>) {
                     });
                 let _ = reply.send(result);
             }
-            Command::StartInjection { mic, cable, latency_ms, sounds, voice, reply } => {
+            Command::StartInjection { mic, cable, latency_ms, sounds, voice, agc, mic_gain, reply } => {
                 injection = None;
-                let result = start_injection(&host, &mic, &cable, latency_ms, sounds, voice).map(|(streams, info)| {
+                let result = start_injection(&host, &mic, &cable, latency_ms, sounds, voice, agc, mic_gain).map(|(streams, info)| {
                     injection = Some(streams);
                     info
                 });
                 let _ = reply.send(result);
             }
-            // Lu directement par InjectionSource.
-            Command::SetVoice(_) => {}
+
+
             Command::StopInjection(reply) => {
                 injection = None;
                 let _ = reply.send(());
@@ -105,59 +105,6 @@ impl MonoSource for MixerSource {
     }
 }
 
-/// Tampon entre le callback micro et le callback de sortie. Les deux horloges ne sont pas
-/// synchronisées : au-delà de `max` échantillons, on jette les plus anciens pour que la
-/// latence ne dérive jamais.
-struct MicQueue {
-    buf: Mutex<VecDeque<f32>>,
-    max: usize,
-}
-
-impl MicQueue {
-    fn push(&self, samples: &[f32]) {
-        let mut q = self.buf.lock().unwrap_or_else(|e| e.into_inner());
-        q.extend(samples);
-        let excess = q.len().saturating_sub(self.max);
-        q.drain(..excess);
-    }
-
-    fn read(&self, out: &mut [f32]) -> usize {
-        let mut q = self.buf.lock().unwrap_or_else(|e| e.into_inner());
-        let n = out.len().min(q.len());
-        for (o, s) in out.iter_mut().zip(q.drain(..n)) {
-            *o = s;
-        }
-        n
-    }
-}
-
-/// Voix du micro (si `voice`) + sons de la soundboard, écrêtés à [-1, 1].
-struct InjectionSource {
-    mic: Arc<MicQueue>,
-    sounds: Arc<Mixer>,
-    voice: Arc<AtomicBool>,
-    scratch: Vec<f32>,
-}
-
-impl MonoSource for InjectionSource {
-    fn fill(&mut self, out: &mut [f32]) {
-        // Le micro est toujours lu (sinon sa file prendrait du retard), mais jeté si la voix est coupée.
-        let n = self.mic.read(out);
-        let n = if self.voice.load(Ordering::Relaxed) { n } else { 0 };
-        out[n..].fill(0.0);
-        if self.sounds.has_voices() {
-            self.scratch.resize(out.len(), 0.0);
-            self.sounds.read(&mut self.scratch);
-            for (o, s) in out.iter_mut().zip(&self.scratch) {
-                *o += s;
-            }
-        }
-        for o in out.iter_mut() {
-            *o = o.clamp(-1.0, 1.0);
-        }
-    }
-}
-
 fn start_injection(
     host: &Host,
     mic: &str,
@@ -165,17 +112,29 @@ fn start_injection(
     latency_ms: u32,
     sounds: Arc<Mixer>,
     voice: Arc<AtomicBool>,
+    agc: Arc<AtomicBool>,
+    mic_gain: Arc<AtomicU32>,
 ) -> Result<((Stream, Stream), InjectionInfo), String> {
     let mic_dev = find_input(host, mic).ok_or_else(|| format!("Micro introuvable : {mic}"))?;
     let cable_dev = find_output(host, cable).ok_or_else(|| format!("Câble virtuel introuvable : {cable}"))?;
 
-    let max = (RATE * (latency_ms * 3 + 20) / 1000) as usize;
-    let queue = Arc::new(MicQueue { buf: Mutex::new(VecDeque::with_capacity(max * 2)), max });
+
+    let queue = MicQueue::new(latency_ms);
+    queue.spawn_monitor();
 
     let input = open_input(&mic_dev, latency_ms, queue.clone())?;
     let q = queue.clone();
     let output = open_output(&cable_dev, latency_ms, &move || {
-        Box::new(InjectionSource { mic: q.clone(), sounds: sounds.clone(), voice: voice.clone(), scratch: Vec::new() })
+        Box::new(InjectionSource {
+            mic: q.clone(),
+            sounds: sounds.clone(),
+            voice: voice.clone(),
+            agc_on: agc.clone(),
+            mic_gain: mic_gain.clone(),
+            agc: Agc::default(),
+            limiter: Limiter::default(),
+            scratch: Vec::new(),
+        })
     })?;
 
     // Avec VB-CABLE, le son envoyé dans « CABLE Input » ressort comme micro « CABLE Output ».
@@ -183,8 +142,8 @@ fn start_injection(
     let info = InjectionInfo {
         mic_name: mic_dev.name().unwrap_or_default(),
         virtual_mic: cable_name.replacen("Input", "Output", 1),
-        // Tampon de capture + tampon de rendu + période du moteur partagé Windows (~10 ms).
-        estimated_latency_ms: latency_ms * 2 + 10,
+        // Capture + rendu + réserve anti-gigue moyenne (~1,5 tampon) + période du moteur Windows (~10 ms).
+        estimated_latency_ms: latency_ms * 7 / 2 + 15,
     };
     Ok(((input, output), info))
 }
@@ -216,6 +175,7 @@ fn open_output(device: &Device, latency_ms: u32, make: &dyn Fn() -> Box<dyn Mono
         match built {
             Ok(stream) => {
                 stream.play().map_err(|e| e.to_string())?;
+                log_config(device, &config, format);
                 return Ok(stream);
             }
             Err(e) => last_err = e.to_string(),
@@ -265,6 +225,7 @@ fn open_input(device: &Device, latency_ms: u32, queue: Arc<MicQueue>) -> Result<
         match built {
             Ok(stream) => {
                 stream.play().map_err(|e| e.to_string())?;
+                log_config(device, &config, format);
                 return Ok(stream);
             }
             Err(e) => last_err = e.to_string(),
@@ -295,4 +256,15 @@ where
         |e| applog::write(&format!("Erreur du flux micro : {e}")),
         None,
     )
+}
+
+/// Format réellement ouvert (diagnostic : un tampon refusé par le pilote retombe sur « Default »).
+fn log_config(device: &Device, config: &StreamConfig, format: SampleFormat) {
+    applog::write(&format!(
+        "Flux ouvert : {} — {} Hz, {} canal(aux), {format}, tampon {:?}",
+        device.name().unwrap_or_default(),
+        config.sample_rate.0,
+        config.channels,
+        config.buffer_size,
+    ));
 }

@@ -59,6 +59,9 @@ impl MicContent {
     }
 }
 
+/// Gain de la voix affiché comme « 100 % » dans les réglages.
+pub const MIC_GAIN_REF: f32 = 1.75;
+
 /// Paramètres de l'application. Les noms de champs JSON sont ceux de la version C#
 /// (PascalCase) pour pouvoir importer sa configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -89,6 +92,12 @@ pub struct AppSettings {
     pub collapsed_folders: Vec<String>,
     /// Recherche automatique d'une nouvelle version sur GitHub (au démarrage puis toutes les 12 h).
     pub check_updates: bool,
+    /// Ramène tous les sons au même niveau perçu.
+    pub normalize_sounds: bool,
+    /// Contrôle automatique du gain de la voix.
+    pub mic_agc: bool,
+    /// Gain de la voix (0 – 3,5), affiché relativement à `MIC_GAIN_REF` : 100 % = 1,75.
+    pub mic_volume: f32,
 }
 
 impl Default for AppSettings {
@@ -110,6 +119,9 @@ impl Default for AppSettings {
             mic_content: MicContent::SoundsAndVoice,
             collapsed_folders: Vec::new(),
             check_updates: true,
+            normalize_sounds: true,
+            mic_agc: false,
+            mic_volume: MIC_GAIN_REF,
         }
     }
 }
@@ -119,6 +131,7 @@ impl AppSettings {
     pub fn clamp(&mut self) {
         self.master_volume = self.master_volume.clamp(0.0, 1.0);
         self.injection_sound_gain = self.injection_sound_gain.clamp(0.0, 2.0);
+        self.mic_volume = self.mic_volume.clamp(0.0, MIC_GAIN_REF * 2.0);
         self.latency_ms = self.latency_ms.clamp(5, 200);
         self.window_width = self.window_width.max(520);
         self.window_height = self.window_height.max(300);

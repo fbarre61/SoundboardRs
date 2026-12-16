@@ -71,7 +71,6 @@ pub struct SoundboardApp {
     install_method: update::install::Method,
     /// Téléchargement et installation d'une mise à jour en cours.
     install_job: Option<update::install::Job>,
-    #[cfg(target_os = "linux")]
     ctx: egui::Context,
     #[cfg(target_os = "linux")]
     picked_tx: Sender<Picked>,
@@ -89,6 +88,9 @@ impl SoundboardApp {
         let mut settings = loaded.settings;
         engine.set_master_volume(settings.master_volume);
         engine.set_mic_content(settings.mic_content);
+        engine.set_normalize(settings.normalize_sounds);
+        engine.set_mic_agc(settings.mic_agc);
+        engine.set_mic_volume(settings.mic_volume);
         let local = engine.start_local_output(&settings.output_device_name, settings.latency_ms);
 
         let (load_tx, load_rx) = spawn_loaders(engine.clone(), cc.egui_ctx.clone());
@@ -168,7 +170,6 @@ impl SoundboardApp {
             update_banner_hidden: false,
             install_method: update::install::detect(),
             install_job: None,
-            #[cfg(target_os = "linux")]
             ctx: cc.egui_ctx.clone(),
             #[cfg(target_os = "linux")]
             picked_tx,

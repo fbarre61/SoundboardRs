@@ -4,8 +4,11 @@
 //!
 //! Backends : WASAPI (`cpal`) sous Windows, PipeWire (`pacat` / `pactl`) sous Linux.
 
+mod agc;
+mod injection;
 pub mod decoder;
 mod mixer;
+mod normalize;
 mod resample;
 #[cfg(target_os = "linux")]
 mod pulse;
@@ -15,12 +18,12 @@ mod streams;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use mixer::Mixer;
 
-use crate::model::{MicContent, PlayMode, PlayOptions};
+use crate::model::{MIC_GAIN_REF, MicContent, PlayMode, PlayOptions};
 
 /// Format interne unique : float 32 bits, mono, 48 kHz.
 pub const RATE: u32 = 48_000;
@@ -68,11 +71,12 @@ pub enum Command {
         sounds: Arc<Mixer>,
         /// Voix du micro réel transmise au micro virtuel (modifiable à chaud).
         voice: Arc<AtomicBool>,
+        /// AGC de la voix (modifiable à chaud).
+        agc: Arc<AtomicBool>,
+        /// Volume de la voix (f32 en bits, modifiable à chaud).
+        mic_gain: Arc<AtomicU32>,
         reply: Sender<Result<InjectionInfo, String>>,
     },
-    /// La voix a été activée ou coupée (Linux : recharge la boucle micro ; Windows : rien à faire).
-    #[cfg_attr(windows, allow(dead_code))]
-    SetVoice(bool),
     StopInjection(Sender<()>),
     /// Ferme tous les flux (et, sous Linux, retire le micro virtuel).
     Shutdown(Sender<()>),
@@ -99,7 +103,6 @@ mod unsupported {
                 Command::StartLocal { reply, .. } => drop(reply.send(Err(MSG.into()))),
                 Command::StartInjection { reply, .. } => drop(reply.send(Err(MSG.into()))),
                 Command::StopInjection(r) | Command::Shutdown(r) => drop(r.send(())),
-                Command::SetVoice(_) => {}
             }
         }
     }
@@ -107,6 +110,12 @@ mod unsupported {
 
 pub struct AudioEngine {
     pcm: RwLock<HashMap<String, Arc<[f32]>>>,
+    /// Gain de normalisation de chaque son, calculé au chargement.
+    norm: RwLock<HashMap<String, f32>>,
+    /// Appliqué aux sons démarrés ensuite (les sons en cours gardent leur niveau).
+    normalize: AtomicBool,
+    mic_agc: Arc<AtomicBool>,
+    mic_gain: Arc<AtomicU32>,
     local: Arc<Mixer>,
     injection: RwLock<Option<Arc<Mixer>>>,
     cmd: Sender<Command>,
@@ -128,6 +137,10 @@ impl AudioEngine {
             .expect("création du thread audio");
         Arc::new(Self {
             pcm: RwLock::default(),
+            norm: RwLock::default(),
+            normalize: AtomicBool::new(true),
+            mic_agc: Arc::new(AtomicBool::new(false)),
+            mic_gain: Arc::new(AtomicU32::new(1f32.to_bits())),
             local,
             injection: RwLock::default(),
             cmd: tx,
@@ -168,6 +181,8 @@ impl AudioEngine {
             latency_ms,
             sounds: sounds.clone(),
             voice: self.voice.clone(),
+            agc: self.mic_agc.clone(),
+            mic_gain: self.mic_gain.clone(),
             reply: tx,
         });
         let info = rx.recv().map_err(|_| "thread audio arrêté".to_string())??;
@@ -202,6 +217,28 @@ impl AudioEngine {
         self.local.set_master_gain(volume.clamp(0.0, 1.0));
     }
 
+    pub fn set_normalize(&self, on: bool) {
+        self.normalize.store(on, Ordering::Relaxed);
+    }
+
+    /// Contrôle automatique du gain de la voix (à chaud).
+    /// Gain de la voix (0 – 3,5), appliqué après l'AGC.
+    pub fn set_mic_volume(&self, volume: f32) {
+        self.mic_gain.store(volume.clamp(0.0, MIC_GAIN_REF * 2.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_mic_agc(&self, on: bool) {
+        self.mic_agc.store(on, Ordering::Relaxed);
+    }
+
+    /// Multiplicateur de normalisation d'un son (1.0 si désactivée).
+    fn level(&self, id: &str) -> f32 {
+        if !self.normalize.load(Ordering::Relaxed) {
+            return 1.0;
+        }
+        self.norm.read().unwrap_or_else(|e| e.into_inner()).get(id).copied().unwrap_or(1.0)
+    }
+
     /// Choisit ce que reçoit le micro virtuel ; s'applique immédiatement, injection active ou non.
     pub fn set_mic_content(&self, content: MicContent) {
         self.inject_sounds.store(content.sounds(), Ordering::Relaxed);
@@ -210,14 +247,13 @@ impl AudioEngine {
         {
             let _ = m.clear();
         }
-        if self.voice.swap(content.voice(), Ordering::Relaxed) != content.voice() {
-            let _ = self.cmd.send(Command::SetVoice(content.voice()));
-        }
+        self.voice.store(content.voice(), Ordering::Relaxed);
     }
 
     // ── Chargement ──────────────────────────────────────────────────────────
 
     pub fn insert_pcm(&self, id: &str, data: Vec<f32>) {
+        self.norm.write().unwrap_or_else(|e| e.into_inner()).insert(id.into(), normalize::gain(&data));
         self.pcm.write().unwrap_or_else(|e| e.into_inner()).insert(id.into(), data.into());
     }
 
@@ -225,6 +261,7 @@ impl AudioEngine {
         self.stop(id);
         self.lock_stopped().remove(id);
         self.pcm.write().unwrap_or_else(|e| e.into_inner()).remove(id);
+        self.norm.write().unwrap_or_else(|e| e.into_inner()).remove(id);
     }
 
     fn data(&self, id: &str) -> Option<Arc<[f32]>> {
@@ -253,14 +290,22 @@ impl AudioEngine {
     pub fn play(&self, id: &str, opts: &PlayOptions) {
         if let Some(data) = self.data(id) {
             self.stop(id);
-            self.start(id, data, opts, false);
+            self.start(id, data, opts, false, true);
+        }
+    }
+
+    /// Écoute de réglage (début / fin) : casque uniquement, jamais envoyée au micro virtuel.
+    pub fn preview(&self, id: &str, opts: &PlayOptions) {
+        if let Some(data) = self.data(id) {
+            self.stop(id);
+            self.start(id, data, opts, false, false);
         }
     }
 
     /// Mode Parallèle : ajoute une voix sans couper celles du même son.
     pub fn play_add(&self, id: &str, opts: &PlayOptions) {
         if let Some(data) = self.data(id) {
-            self.start(id, data, opts, false);
+            self.start(id, data, opts, false, true);
         }
     }
 
@@ -270,7 +315,7 @@ impl AudioEngine {
         if self.is_playing(id) {
             self.stop(id);
         } else if let Some(data) = self.data(id) {
-            self.start(id, data, opts, opts.resume);
+            self.start(id, data, opts, opts.resume, true);
         }
     }
 
@@ -298,6 +343,7 @@ impl AudioEngine {
 
     /// Volume d'un son, appliqué immédiatement s'il joue.
     pub fn set_volume(&self, id: &str, volume: f32) {
+        let volume = volume * self.level(id);
         self.local.set_gain(id, volume);
         if let Some(m) = self.injection_mixer() {
             m.set_gain(id, volume);
@@ -330,7 +376,7 @@ impl AudioEngine {
 
     /// Démarre une voix sur la plage début / fin du son. La position d'arrêt mémorisée est
     /// toujours consommée : elle ne sert qu'à la reprise qui suit immédiatement l'arrêt.
-    fn start(&self, id: &str, data: Arc<[f32]>, opts: &PlayOptions, resume: bool) {
+    fn start(&self, id: &str, data: Arc<[f32]>, opts: &PlayOptions, resume: bool, inject: bool) {
         let range = sample_range(opts, data.len());
         let stopped = self.lock_stopped().remove(id);
         let from = match stopped {
@@ -338,10 +384,11 @@ impl AudioEngine {
             _ => range.start,
         };
         let range = from..range.end;
-        if let Some(m) = self.injection_mixer().filter(|_| self.inject_sounds.load(Ordering::Relaxed)) {
-            m.add_range(id, data.clone(), opts.volume, range.clone());
+        let volume = opts.volume * self.level(id);
+        if let Some(m) = self.injection_mixer().filter(|_| inject && self.inject_sounds.load(Ordering::Relaxed)) {
+            m.add_range(id, data.clone(), volume, range.clone());
         }
-        self.local.add_range(id, data, opts.volume, range);
+        self.local.add_range(id, data, volume, range);
     }
 }
 

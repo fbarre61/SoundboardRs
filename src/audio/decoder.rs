@@ -13,7 +13,7 @@ use symphonia::core::probe::Hint;
 
 use super::{RATE, resample::resample_offline};
 
-pub const AUDIO_EXTENSIONS: [&str; 4] = ["wav", "mp3", "ogg", "flac"];
+pub const AUDIO_EXTENSIONS: [&str; 5] = ["wav", "mp3", "ogg", "flac", "m4a"];
 
 pub fn is_audio_file(path: &Path) -> bool {
     path.extension()
